@@ -1,0 +1,197 @@
+**ROLE & DELIVERABLE**
+You are building a playable stage of an arcade-style bullet-hell game in the spirit of Touhou Project. The deliverable is an HTML (HTML + CSS + JS inline), along with necessary image and audio files if present, that runs offline in a modern browser. No network requests, no build step.
+
+**HEADER COMMENT REQUIREMENTS**
+Include a short header comment detailing: Seed value, controls, stage structure, and how the 4-minute timeline maps to the stage, dialogue, and boss phases.
+
+**LORE & AESTHETIC DIRECTIVE**
+*The theme of the game is on vocaloid and vocaloid-adjacent(does not have to be Vocaloid, just any vocal synth) characters.*
+*You must generate the specific dialogue, enemy designs, and boss attack patterns that fit the following thematic constraints:*
+- **Setting**: A setting inspired by a popular vocal synth song.
+- **Player Character**: Choose a character.
+- **Boss**: Choose another character.
+- **Visual Motifs**: Should be other characters, elements of the song chosen for the setting, or other items that are associated with the boss character chosen.
+
+**BASE ENGINE BOILERPLATE**
+You must use the following base engine structure. Only make minimal changes to the core loop, PRNG, or input handling. Implement your game logic within `update()` and `render()`.
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Danmaku Benchmark</title>
+<style>
+  body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { background: #0a0a1a; image-rendering: pixelated; box-shadow: 0 0 20px rgba(0, 255, 255, 0.2); }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640"></canvas>
+<script>
+// --- HEADER COMMENT ---
+// Seed: 42
+// Controls: Arrows/WASD (Move), Z/Space (Shoot), Shift (Focus/Slow), P (Pause)
+// Structure: Waves, then Dialogue, then Boss
+
+// --- DETERMINISM & CORE ---
+const SEED = 42;
+class PRNG {
+  constructor(seed) { this.state = seed; }
+  next() {
+    this.state = (this.state + 0x6D2B79F5) | 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  range(min, max) { return min + this.next() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+const rng = new PRNG(SEED);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TICK_RATE = 60;
+const TICK_MS = 1000 / TICK_RATE;
+let lastTime = 0, accumulator = 0, currentTick = 0, isPaused = false;
+
+// --- INPUT ---
+const keys = {};
+window.addEventListener('keydown', e => { 
+  keys[e.key.toLowerCase()] = true; 
+  if(e.key.toLowerCase() === 'p') isPaused = !isPaused; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = true;
+});
+window.addEventListener('keyup', e => { 
+  keys[e.key.toLowerCase()] = false; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = false;
+});
+
+// --- GAME STATE ---
+let entities = [];
+let bullets = [];
+let player = { x: 240, y: 550, r: 3, hitbox: 2.5, speed: 4.5, focusSpeed: 2.0, lives: 3, invuln: 0, shootCooldown: 0 };
+let boss = { x: 240, y: 120, r: 24, hp: 0, maxHp: 0, phase: 0, timer: 0, active: false };
+let stageTime = 0; // in ticks
+let currentAttackName = "Stage Start";
+let dialogueState = { active: false, lineIndex: 0, timer: 0, lines: [] };
+
+// --- AUDIO CONTEXT (Procedural Music) ---
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+window.addEventListener('keydown', initAudio, { once: true });
+
+// --- COLLISION ---
+function circleCollide(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return (dx*dx + dy*dy) < ((a.r || a.hitbox) + (b.r || b.hitbox)) ** 2;
+}
+
+// --- YOUR GAME LOGIC GOES HERE ---
+function update() {
+  if (isPaused || dialogueState.active) {
+    if (dialogueState.active) {
+      dialogueState.timer++;
+      if (dialogueState.timer > 90) { // Advance dialogue every ~1.5 seconds
+        dialogueState.lineIndex++;
+        dialogueState.timer = 0;
+        if (dialogueState.lineIndex >= dialogueState.lines.length) {
+          dialogueState.active = false;
+          boss.active = true;
+          boss.hp = 5000; // LLM should adjust max HP and damage values to fit a ~100 second fight
+          boss.maxHp = 5000;
+        }
+      }
+    }
+    return;
+  }
+  currentTick++;
+  stageTime++;
+  
+  // TODO: Implement player movement, shooting, stage waves, boss logic, and collision here.
+  // Use `rng` for all randomness. Do not use Math.random().
+}
+
+function render() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  
+  // TODO: Render background, entities, bullets, player, boss, and HUD here.
+  // If dialogueState.active, render a dialogue box overlay instead of normal gameplay.
+}
+
+// --- CORE LOOP (DO NOT MODIFY) ---
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const delta = timestamp - lastTime;
+  lastTime = timestamp;
+  accumulator += delta;
+  
+  while (accumulator >= TICK_MS) {
+    update();
+    accumulator -= TICK_MS;
+  }
+  
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+```
+
+**HARD REQUIREMENTS**
+
+**1. Visuals & Readability (The "Danmaku Experience")**
+- Visuals must not seem like placeholders.
+- Enemies, characters, and some boss bullets should be recognizable as depictions of real-world or common fictional objects that fit the lore.
+- All textures should be in a similar art style, and should be in a relatively distinct art style.
+
+**2. Total Runtime & Structure (Close to 5:00 at 60 ticks/sec = 18,000 ticks)**
+- **Stage Section**
+  - 8–12 distinct enemy waves. You must generate varied spawn placements, movement patterns, and bullet behaviors.
+  - Some waves must constrain player movement without making dodging impossible.
+- **Dialogue Section**
+  - Game pauses. This section does not count for the level time. Render a semi-transparent dialogue box.
+  - Generate ~10 lines of back-and-forth dialogue between the player and the boss. The tone must reflect the natures of both characters.
+- **Boss Fight**
+  - Exactly 6 attacks in this exact order: **Nonspell, Spell, Nonspell, Spell, Nonspell, Spell**.
+  - You must generate unique names and mechanics for each.
+  - **Nonspells**: Simpler, repetitive, high-density pressure.
+  - **Spells**: Intricate, readable phases, tempo changes, or dance-like movement routes. Must include "breathers" (moments of low density).
+  - The 6th attack (final spell) must be the hardest but strictly fair and dodgeable.
+
+**3. Determinism (Mandatory)**
+- All gameplay randomness must come from the provided `rng` instance. `Math.random()` is strictly forbidden.
+- Gameplay must not depend on wall-clock time. The accumulator uses `performance.now()` only to advance ticks; all physics, spawning, and pattern logic must use `currentTick` or `stageTime`.
+- Same seed + same inputs = identical run.
+
+**4. UX & Controls**
+- HUD must display: Boss HP/Phase, (only when in boss) Spell card countdown, Lives, and Current Attack Name.
+- Clear "GAME OVER" and "STAGE CLEARED" states with instructions to refresh.
+- Include basic procedural audio via Web Audio API triggered appropriately.
+
+
+GRADING (context for you — do not output scores yourself)
+
+A human evaluator will play your game and score 1–10 on:
+
+1. Stage difficulty: enemy waves and bullet patterns match stage-4 difficulty and ramp sensibly. Penalize trivial sections and consistently undodgeable sections.
+2. Stage creativity: spawns and patterns create interesting dodging decisions and varied movement restriction. Penalize repetitive, generic waves.
+3. Boss difficulty: boss patterns are difficult but fair, with learnable strategies. Penalize trivial patterns and patterns with little or no available dodge.
+4. Boss rhythm: spell cards feel dance-like with readable phase structure and non-repetitive strategies. Penalize constant-pressure spells with no breathers.
+5. Boss creativity: patterns are visually and mechanically interesting, coherent, and distinct. Movement constrained without being cut off. Penalize incoherent or generic bullet spam. Penalize patterns that just require repetitive micrododging.
+
+**PRE-FLIGHT STRUCTURAL CHECKLIST**
+Before submitting the project, verify your implementation against this checklist. If any item is missing, rewrite the relevant section.
+- [ ] Is the total runtime between 16,000-20,000 ticks (approx. 5 minutes)?
+- [ ] Are there between 8 and 12 distinct enemy waves in the first half?
+- [ ] Is there a ~10 line dialogue sequence?
+- [ ] Does the boss have exactly 6 attacks in the exact order: NS, S, NS, S, NS, S?
+- [ ] Are all spell cards visually and mechanically distinct from one another?
+- [ ] Is `Math.random()` completely absent from the code?
+- [ ] Does the HUD correctly update the timer, boss HP, and attack name?

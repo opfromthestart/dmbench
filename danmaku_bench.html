@@ -1,0 +1,1614 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Danmaku Benchmark</title>
+<style>
+  body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { background: #0a0a1a; image-rendering: pixelated; box-shadow: 0 0 20px rgba(0, 255, 255, 0.2); }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640"></canvas>
+<script>
+// --- HEADER COMMENT ---
+// =====================================================================
+// CLARITY - The Refinery Below  (Danmaku Benchmark stage)
+// =====================================================================
+// Seed     : 42 - a single deterministic PRNG (`rng`, mulberry-style) drives
+//            ALL gameplay randomness (the built-in PRNG is never bypassed;
+//            audio noise uses a fixed sine-hash instead). All pattern,
+//            spawn and physics logic is driven by currentTick / stageTime;
+//            wall-clock time is never used for gameplay. Same seed + same
+//            inputs = identical run.
+// Controls : Arrows / WASD  - move
+//            Z or Space     - shoot (also advances dialogue)
+//            Shift          - focus mode (slow movement, shows hitbox)
+//            P              - pause          R - restart after a run ends
+//
+// 4-minute timeline map (60 ticks/s, ~14,400 ticks total):
+//   0:00-2:00 (ticks 0-7200)  STAGE - 10 named waves of cult-lab enemies:
+//       W1  Glass Harvest      (reagent vials descending, aimed droplets)
+//       W2  The Procession     (hooded acolytes, violet ring bursts)
+//       W3  Needle Liturgy     (locking, diving syringes + trails; constrains movement)
+//       W4  Swinging Censers   (chain-swinging thuribles, smoke spirals)
+//       W5  Capsule Choir      (pill rows that split into halves when destroyed)
+//       W6  Saline Veils       (IV-drip bullet curtains with drifting gaps; constrains)
+//       W7  Combined Rite      (acolytes + vials mixed assault)
+//       W8  Fumes of Penance   (gas canisters: sweeping bullet walls with gaps)
+//       W9  Communion Line     (thurible + syringe + vial combination)
+//       W10 Final Hymn         (swarm rush, then the field falls silent)
+//   2:00-2:15 (ticks ~7201-8110) DIALOGUE - 10 lines between Dr. Elena Voss
+//       and Father Malachi Vesper (auto-advance ~1.5s per line; Z skips ahead).
+//       Gameplay is suspended; a semi-transparent dialogue box is rendered.
+//   2:15-4:00 (ticks ~8110-14700) BOSS - exactly 6 attacks in the exact order
+//       Nonspell, Spell, Nonspell, Spell, Nonspell, Spell (990 ticks each,
+//       plus break/transition). Each ends early if its HP pool is broken:
+//       1 NS "Radiance of the Golden Wafer"                 - wafer rings + aimed needle fans
+//       2 S  "Clarity Sign - Chalice of Crimson Communion"  - pouring wine columns vs rising
+//                                                             bubbles; pour/rest tempo, breathers
+//       3 NS "Thurible Spiral - Incense of the Deep"        - twin orbiting censers, 6-arm
+//                                                             smoke spiral + gold cross bursts
+//       4 S  "Vesper Hymn - Stained Glass Cathedral"        - orbiting glass rings (dance-like
+//                                                             routes) + telegraphed light shafts;
+//                                                             staggered cohorts = breathers
+//       5 NS "Crozier Barrage - Light of the Flock"         - sweeping boss, dense aimed
+//                                                             5-way fans + gap curtains
+//       6 S  "Communion - Blood of the Martyr, Memory of Eleven" - FINAL & hardest, strictly
+//                                                             fair: rotating red cross-arms +
+//                                                             aimed wafers + telegraphed memory
+//                                                             shards, rhythmic calm windows.
+// Debug/automation (passive, does not affect determinism):
+//   window.GAME.step(n) fixed-tick fast-forward, .resume(), .state().
+// =====================================================================
+
+// --- DETERMINISM & CORE ---
+const SEED = 42;
+class PRNG {
+  constructor(seed) { this.state = seed; }
+  next() {
+    this.state = (this.state + 0x6D2B79F5) | 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  range(min, max) { return min + this.next() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+const rng = new PRNG(SEED);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TICK_RATE = 60;
+const TICK_MS = 1000 / TICK_RATE;
+let lastTime = 0, accumulator = 0, currentTick = 0, isPaused = false;
+
+// --- INPUT ---
+const keys = {};
+window.addEventListener('keydown', e => { 
+  keys[e.key.toLowerCase()] = true; 
+  if(e.key.toLowerCase() === 'p') isPaused = !isPaused; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = true;
+});
+window.addEventListener('keyup', e => { 
+  keys[e.key.toLowerCase()] = false; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = false;
+});
+
+// --- GAME STATE ---
+let entities = [];
+let bullets = [];
+let player = { x: 240, y: 550, r: 3, hitbox: 2.5, speed: 4.5, focusSpeed: 2.0, lives: 3, invuln: 0, shootCooldown: 0 };
+let boss = { x: 240, y: 120, r: 24, hp: 0, maxHp: 0, phase: 0, timer: 0, active: false };
+let stageTime = 0; // in ticks
+let currentAttackName = "Stage Start";
+let dialogueState = { active: false, lineIndex: 0, timer: 0, lines: [] };
+
+// --- AUDIO CONTEXT (Procedural Music) ---
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  setupAudio();
+}
+window.addEventListener('keydown', initAudio, { once: true });
+
+// --- COLLISION ---
+function circleCollide(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return (dx*dx + dy*dy) < ((a.r || a.hitbox) + (b.r || b.hitbox)) ** 2;
+}
+
+// --- YOUR GAME LOGIC GOES HERE ---
+// ============================================================
+// CONTENT CONSTANTS
+// ============================================================
+const TAU = Math.PI * 2;
+const COL = {
+  gold: '#ffd75e', goldDeep: '#e6b422', velvet: '#8c1230', velvetDark: '#5c0a20',
+  cyan: '#4df3ff', cyanSoft: '#9ffbff', wine: '#ff2e4d', wineDark: '#a01230',
+  smoke: '#b9a8d6', green: '#5dff8a', amber: '#ffb347', violet: '#b06cff'
+};
+const STAGE_DIALOGUE_TICK = 7200;
+const SHAFT_X = [90, 250, 390, 160, 320];
+const RADII = { wafer:5.5, needle:3.6, wine:6, smoke:6.5, cross:6, glass:5, bubble:6, mem:4.5, drop:4.6, orb:5.4, trail:3.4, cap:4.4, puff:6 };
+
+// Boss attack table: EXACT order NS, S, NS, S, NS, S. dur = 990 ticks (~16.5s),
+// + ~50 break + ~45 transition per phase -> worst case (timeouts) ~4:04 total.
+const ATTACKS = [
+  { name: 'Radiance of the Golden Wafer',                    tag: 'NS', hp: 10200, dur: 990 },
+  { name: 'Clarity Sign - Chalice of Crimson Communion',     tag: 'S',  hp: 10800, dur: 990 },
+  { name: 'Thurible Spiral - Incense of the Deep',           tag: 'NS', hp: 11200, dur: 990 },
+  { name: 'Vesper Hymn - Stained Glass Cathedral',           tag: 'S',  hp: 11800, dur: 990 },
+  { name: 'Crozier Barrage - Light of the Flock',            tag: 'NS', hp: 12200, dur: 990 },
+  { name: 'Communion - Blood of the Martyr, Memory of Eleven', tag: 'S', hp: 12800, dur: 990 }
+];
+
+// Stage wave table (ticks): 10 distinct waves across 0-7200.
+const WAVES = [
+  { a: 40,   b: 700,  name: 'Wave 1 - Glass Harvest' },
+  { a: 700,  b: 1450, name: 'Wave 2 - The Procession' },
+  { a: 1450, b: 2150, name: 'Wave 3 - Needle Liturgy' },
+  { a: 2150, b: 2900, name: 'Wave 4 - Swinging Censers' },
+  { a: 2900, b: 3650, name: 'Wave 5 - Capsule Choir' },
+  { a: 3650, b: 4400, name: 'Wave 6 - Saline Veils' },
+  { a: 4400, b: 5150, name: 'Wave 7 - Combined Rite' },
+  { a: 5150, b: 5900, name: 'Wave 8 - Fumes of Penance' },
+  { a: 5900, b: 6600, name: 'Wave 9 - Communion Line' },
+  { a: 6600, b: 7200, name: 'Wave 10 - Final Hymn' }
+];
+
+// Dialogue: exactly 10 lines, auto-advances every ~90 ticks (900 ticks total).
+const DIALOGUE = [
+  { who: 'V', text: 'So the Institute finally sends a child. Welcome, Dr. Voss. The door was never locked - faith needs no key.' },
+  { who: 'E', text: 'Father Vesper. By authority of the Meridian Institute, this facility is finished. Hand over the Clarity synthesis.' },
+  { who: 'V', text: 'Stolen? Child, we refined it. Clarity was ours before your Institute ever stitched on its lab coat.' },
+  { who: 'E', text: 'Clarity hollows people out! One hour of focus - and the self is gone by morning. I have seen the subjects!' },
+  { who: 'V', text: 'As have I. Every batch, every face... including a small girl with a burn scar on her left wrist. Test Subject Eleven.' },
+  { who: 'E', text: 'That file is sealed. How could you possibly know that?! Who told you?!' },
+  { who: 'V', text: 'No one, child. You are what remains of our finest work. They wiped you, renamed you, and sent you back to erase the proof.' },
+  { who: 'E', text: 'You are lying. The Institute rescued me when I was hurt. They would never -' },
+  { who: 'E', text: '...Do not call me that! I am a researcher, not your relic - and I came here to end you!' },
+  { who: 'V', text: 'Then come, little Eleven. Commune with me - and remember exactly who made you.' }
+];
+
+// --- RUN STATE ---
+let score = 0, gameOver = false, cleared = false, clearTime = 0, overTime = 0;
+let autoHold = false; // debug fast-forward lock (used only by window.GAME.step)
+let waveName = 'Approach';
+let bossPhase = -1, phaseT = 0, transT = 0, breakT = 0, bossInvuln = true;
+let parts = [];
+let boomSfxCd = 0, shootSfxAlt = 0;
+
+// ============================================================
+// PROCEDURAL SPRITES (glow baked once via shadowBlur; drawImage is fast)
+// ============================================================
+function bakeCanvas(sz, fn) {
+  const c = document.createElement('canvas');
+  c.width = sz; c.height = sz;
+  const g = c.getContext('2d');
+  g.translate(sz / 2, sz / 2);
+  fn(g);
+  return c;
+}
+function bakeRot(sz, n, fn) {
+  const arr = [];
+  for (let i = 0; i < n; i++) {
+    arr.push(bakeCanvas(sz, g => { g.rotate(i / n * TAU); fn(g); }));
+  }
+  return arr;
+}
+const SPR = {};
+function bakeSprites() {
+  // Player shot: cyan energy bolt (pointing up)
+  SPR.pshot = bakeCanvas(24, g => {
+    g.shadowColor = COL.cyan; g.shadowBlur = 9;
+    g.fillStyle = '#eaffff';
+    g.beginPath(); g.moveTo(0, -8); g.lineTo(3.4, -1); g.lineTo(3.4, 6); g.lineTo(-3.4, 6); g.lineTo(-3.4, -1); g.closePath(); g.fill();
+    g.fillStyle = COL.cyan; g.fillRect(-1.7, -5, 3.4, 12);
+  });
+  // White communion wafer with gold rim
+  SPR.wafer = bakeCanvas(28, g => {
+    g.shadowColor = '#fff6c9'; g.shadowBlur = 10;
+    g.fillStyle = '#fdf6da';
+    g.beginPath(); g.arc(0, 0, 6, 0, TAU); g.fill();
+    g.shadowBlur = 0;
+    g.strokeStyle = COL.goldDeep; g.lineWidth = 1.6; g.stroke();
+    g.strokeStyle = 'rgba(214,178,74,0.8)'; g.beginPath(); g.arc(0, 0, 3.4, 0, TAU); g.stroke();
+  });
+  // Golden needle (aimed), baked in 24 rotations along +x
+  SPR.needle = bakeRot(34, 24, g => {
+    g.shadowColor = COL.gold; g.shadowBlur = 8;
+    g.fillStyle = '#ffe9a3';
+    g.beginPath(); g.moveTo(10, 0); g.lineTo(1, -3.2); g.lineTo(-8, -1.7); g.lineTo(-8, 1.7); g.lineTo(1, 3.2); g.closePath(); g.fill();
+  });
+  // Red wine droplet
+  SPR.wine = bakeCanvas(30, g => {
+    g.shadowColor = COL.wine; g.shadowBlur = 11;
+    g.fillStyle = '#ff5570';
+    g.beginPath(); g.arc(0, 0, 6.5, 0, TAU); g.fill();
+    g.shadowBlur = 0;
+    g.fillStyle = COL.wineDark;
+    g.beginPath(); g.arc(0, 0, 3.2, 0, TAU); g.fill();
+  });
+  // Lavender incense smoke puff
+  SPR.smoke = bakeCanvas(42, g => {
+    g.shadowColor = '#9d8cc4'; g.shadowBlur = 12;
+    g.fillStyle = 'rgba(196,180,228,0.92)';
+    g.beginPath(); g.arc(0, 0, 7.5, 0, TAU); g.fill();
+    g.fillStyle = 'rgba(236,228,252,0.85)';
+    g.beginPath(); g.arc(0, 0, 4, 0, TAU); g.fill();
+  });
+  // Gold cross bullet (cult motif), 24 rotations
+  SPR.cross = bakeRot(36, 24, g => {
+    g.shadowColor = COL.gold; g.shadowBlur = 10;
+    g.fillStyle = '#ffe08a';
+    g.fillRect(-2.4, -9, 4.8, 18); g.fillRect(-9, -2.4, 18, 4.8);
+    g.fillStyle = '#fff3c0'; g.fillRect(-1.2, -9, 2.4, 18);
+  });
+  // Stained-glass shards: 4 colors x 12 rotations
+  SPR.glass = ['#57b9ff', '#59e0a0', '#ff6d7e', '#ffc45e'].map(col => bakeRot(30, 12, g => {
+    g.shadowColor = col; g.shadowBlur = 9;
+    g.fillStyle = col;
+    g.beginPath(); g.moveTo(0, -7.5); g.lineTo(4.8, 0); g.lineTo(0, 7.5); g.lineTo(-4.8, 0); g.closePath(); g.fill();
+    g.shadowBlur = 0;
+    g.fillStyle = 'rgba(255,255,255,0.75)';
+    g.beginPath(); g.moveTo(0, -3.6); g.lineTo(2.3, 0); g.lineTo(0, 3.6); g.lineTo(-2.3, 0); g.closePath(); g.fill();
+  }));
+  // Rising gold bubble (communion fizz)
+  SPR.bubble = bakeCanvas(32, g => {
+    g.shadowColor = COL.gold; g.shadowBlur = 10;
+    g.strokeStyle = '#ffe9a3'; g.lineWidth = 2.2;
+    g.beginPath(); g.arc(0, 0, 6.5, 0, TAU); g.stroke();
+    g.fillStyle = 'rgba(255,222,120,0.35)'; g.fill();
+    g.shadowBlur = 0;
+    g.fillStyle = '#fff6cf';
+    g.beginPath(); g.arc(-2, -2, 1.8, 0, TAU); g.fill();
+  });
+  // White memory shard (final spell), 16 rotations
+  SPR.mem = bakeRot(30, 16, g => {
+    g.shadowColor = '#dfe9ff'; g.shadowBlur = 10;
+    g.fillStyle = '#f2f6ff';
+    g.beginPath(); g.moveTo(0, -7.5); g.lineTo(4.6, 0); g.lineTo(0, 7.5); g.lineTo(-4.6, 0); g.closePath(); g.fill();
+    g.shadowBlur = 0;
+    g.strokeStyle = '#8fb2ff'; g.lineWidth = 1.2; g.stroke();
+  });
+  // Green chemical droplet (stage)
+  SPR.drop = bakeCanvas(24, g => {
+    g.shadowColor = COL.green; g.shadowBlur = 9;
+    g.fillStyle = '#8dffab';
+    g.beginPath(); g.arc(0, -1.5, 4.6, 0, TAU); g.fill();
+    g.beginPath(); g.moveTo(0, 6.2); g.quadraticCurveTo(-4.6, 0.8, 0, -4.6); g.quadraticCurveTo(4.6, 0.8, 0, 6.2); g.fill();
+  });
+  // Violet orb (acolyte rings)
+  SPR.orb = bakeCanvas(28, g => {
+    g.shadowColor = COL.violet; g.shadowBlur = 10;
+    g.fillStyle = '#c98cff';
+    g.beginPath(); g.arc(0, 0, 5.6, 0, TAU); g.fill();
+    g.shadowBlur = 0;
+    g.fillStyle = '#f0dfff';
+    g.beginPath(); g.arc(0, 0, 2.4, 0, TAU); g.fill();
+  });
+  // Small amber trail bead (syringe dives)
+  SPR.trail = bakeCanvas(18, g => {
+    g.shadowColor = COL.amber; g.shadowBlur = 7;
+    g.fillStyle = '#ffd27f';
+    g.beginPath(); g.arc(0, 0, 3.4, 0, TAU); g.fill();
+  });
+  // Gold capsule pill bullet, 12 rotations
+  SPR.cap = bakeRot(26, 12, g => {
+    g.shadowColor = COL.amber; g.shadowBlur = 7;
+    g.fillStyle = '#ffcf6b'; g.fillRect(-6.5, -2.6, 6.5, 5.2);
+    g.fillStyle = '#fff1d0'; g.fillRect(0, -2.6, 6.5, 5.2);
+  });
+  // Green toxic gas puff (stage walls)
+  SPR.puff = bakeCanvas(36, g => {
+    g.shadowColor = '#79e0a0'; g.shadowBlur = 11;
+    g.fillStyle = 'rgba(150,235,180,0.9)';
+    g.beginPath(); g.arc(0, 0, 7, 0, TAU); g.fill();
+    g.fillStyle = 'rgba(230,255,240,0.8)';
+    g.beginPath(); g.arc(0, 0, 3.6, 0, TAU); g.fill();
+  });
+}
+bakeSprites();
+
+function bulletSprite(b) {
+  switch (b.type) {
+    case 'wafer': return SPR.wafer;
+    case 'needle': { const i = ((Math.round(Math.atan2(b.vy, b.vx) / TAU * 24)) % 24 + 24) % 24; return SPR.needle[i]; }
+    case 'wine': return SPR.wine;
+    case 'smoke': return SPR.smoke;
+    case 'cross': { const i = ((Math.round((b.ang || 0) / TAU * 24)) % 24 + 24) % 24; return SPR.cross[i]; }
+    case 'glass': { const i = ((Math.round((b.ang || 0) / TAU * 12)) % 12 + 12) % 12; return SPR.glass[b.ci || 0][i]; }
+    case 'bubble': return SPR.bubble;
+    case 'mem': { const i = ((Math.round((b.ang || 0) / TAU * 16)) % 16 + 16) % 16; return SPR.mem[i]; }
+    case 'drop': return SPR.drop;
+    case 'orb': return SPR.orb;
+    case 'trail': return SPR.trail;
+    case 'cap': { const i = ((Math.round(Math.atan2(b.vy, b.vx) / TAU * 12)) % 12 + 12) % 12; return SPR.cap[i]; }
+    case 'puff': return SPR.puff;
+    case 'pshot': return SPR.pshot;
+  }
+  return SPR.wafer;
+}
+
+// ============================================================
+// PROCEDURAL AUDIO (Web Audio API; noise via a fixed sine-hash, PRNG-free)
+// ============================================================
+let masterGain = null, noiseBuf = null;
+function setupAudio() {
+  if (!audioCtx || masterGain) return;
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.5;
+  masterGain.connect(audioCtx.destination);
+  const len = Math.floor(audioCtx.sampleRate * 0.5);
+  noiseBuf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < len; i++) { d[i] = (((Math.sin(i * 12.9898) * 43758.5453) % 1) + 1) % 1 * 2 - 1; }
+}
+function beep(freq, dur, type, vol, slideTo, when) {
+  if (!audioCtx || !masterGain) return;
+  const t0 = audioCtx.currentTime + (when || 0);
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type || 'square';
+  o.frequency.setValueAtTime(Math.max(30, freq), t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  o.connect(g); g.connect(masterGain);
+  o.start(t0); o.stop(t0 + dur + 0.03);
+}
+function noiseHit(dur, vol, cut, when) {
+  if (!audioCtx || !masterGain || !noiseBuf) return;
+  const t0 = audioCtx.currentTime + (when || 0);
+  const s = audioCtx.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+  const f = audioCtx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = cut;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  s.connect(f); f.connect(g); g.connect(masterGain);
+  s.start(t0); s.stop(t0 + dur + 0.03);
+}
+function sfx(n) {
+  if (!audioCtx || !masterGain) return;
+  switch (n) {
+    case 'shoot': beep(760, 0.05, 'square', 0.016, 240); break;
+    case 'boom': noiseHit(0.22, 0.09, 900); beep(120, 0.25, 'sine', 0.05, 45); break;
+    case 'death': noiseHit(0.5, 0.11, 700); beep(420, 0.55, 'sawtooth', 0.06, 55); break;
+    case 'break': beep(523, 0.4, 'triangle', 0.05); beep(659, 0.4, 'triangle', 0.05, null, 0.06); beep(784, 0.5, 'triangle', 0.05, null, 0.12); noiseHit(0.4, 0.06, 1400); break;
+    case 'roar': beep(88, 0.7, 'sawtooth', 0.05, 60); noiseHit(0.6, 0.05, 300); break;
+    case 'blip': beep(880, 0.06, 'sine', 0.03); break;
+    case 'tele': beep(1245, 0.14, 'sine', 0.04, 1660); break;
+    case 'clear': [523, 659, 784, 1047].forEach((f, i) => beep(f, 0.5, 'triangle', 0.05, null, i * 0.12)); break;
+  }
+}
+function boomSfx() { if (boomSfxCd <= 0) { sfx('boom'); boomSfxCd = 7; } }
+const nf = (semi, base) => (base || 146.83) * Math.pow(2, semi / 12);
+function musicTick() {
+  if (!audioCtx || !masterGain) return;
+  if (gameOver || cleared || dialogueState.active) return;
+  if (currentTick % 15 !== 0) return;
+  const step = (currentTick / 15) | 0;
+  if (boss.active && bossPhase >= 0) {
+    const roots = [0, 8, 3, 10], root = roots[(step >> 4) % 4];
+    if (step % 2 === 0) beep(nf(root - 24), 0.16, 'triangle', 0.045);
+    const arp = [0, 3, 7, 10, 12, 10, 7, 3];
+    beep(nf(root + arp[step % 8]), 0.12, 'square', 0.014);
+    if (step % 4 === 2) noiseHit(0.03, 0.012, 4000);
+  } else {
+    const roots = [0, 8, 5, 3], root = roots[(step >> 4) % 4];
+    if (step % 4 === 0) beep(nf(root - 24), 0.5, 'sine', 0.04);
+    const arp = [0, 7, 12, 15, 12, 7, 3, 7];
+    beep(nf(root + arp[step % 8]), 0.18, 'triangle', 0.016);
+    if (step % 16 === 8) beep(nf(root + 3), 0.9, 'sine', 0.012);
+  }
+}
+
+// ============================================================
+// BULLETS & FX HELPERS
+// ============================================================
+function eb(x, y, vx, vy, type, extra) {
+  if (bullets.length > 1750) return null;
+  const b = { x: x, y: y, vx: vx, vy: vy, type: type, r: RADII[type] || 5, t: 0, hostile: true, ang: Math.atan2(vy, vx) };
+  if (extra) Object.assign(b, extra);
+  bullets.push(b);
+  return b;
+}
+function pb(x, y) {
+  if (bullets.length > 1900) return;
+  bullets.push({ x: x, y: y, vx: 0, vy: -9.5, r: 4, type: 'pshot', t: 0, hostile: false });
+}
+function aimedAt(x, y, speed, type, extra) {
+  const a = Math.atan2(player.y - y, player.x - x);
+  return eb(x, y, Math.cos(a) * speed, Math.sin(a) * speed, type, extra);
+}
+function fanAim(x, y, n, spread, speed, type) {
+  const a = Math.atan2(player.y - y, player.x - x);
+  for (let k = 0; k < n; k++) {
+    const a2 = a + (k - (n - 1) / 2) * spread;
+    eb(x, y, Math.cos(a2) * speed, Math.sin(a2) * speed, type, { ang: a2 });
+  }
+}
+function ring(x, y, n, speed, type, off) {
+  for (let k = 0; k < n; k++) {
+    const a = (off || 0) + k * TAU / n;
+    eb(x, y, Math.cos(a) * speed, Math.sin(a) * speed, type, { ang: a });
+  }
+}
+function addSpark(x, y, col, n, sp) {
+  for (let k = 0; k < n; k++) {
+    if (parts.length > 520) return;
+    const a = rng.next() * TAU, v = sp * (0.4 + rng.next() * 0.9);
+    parts.push({ k: 's', x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 22 + rng.int(0, 14), max: 36, col: col });
+  }
+}
+function addRing(x, y, col, r0, r1, life) {
+  if (parts.length > 560) return;
+  parts.push({ k: 'r', x: x, y: y, r0: r0, r1: r1, life: life, max: life, col: col });
+}
+function addStar(x, y) {
+  if (parts.length > 560) return;
+  parts.push({ k: 'st', x: x, y: y, vx: rng.range(-0.7, 0.7), vy: rng.range(-1.4, -0.3), life: 34 + rng.int(0, 22), max: 56, col: '#ffe9a3' });
+}
+function addGlint(x) { parts.push({ k: 'g', x: x, life: 30, max: 30 }); }
+function addTele(x, y, a) { parts.push({ k: 't', x: x, y: y, a: a, life: 45, max: 45 }); }
+
+function convertBullets() {
+  let n = 0;
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    if (b.hostile) { addStar(b.x, b.y); bullets.splice(i, 1); if (++n > 400) break; }
+  }
+}
+
+// ============================================================
+// PLAYER
+// ============================================================
+function updatePlayer() {
+  const foc = !!keys['shift'];
+  const sp = foc ? player.focusSpeed : player.speed;
+  let dx = (keys['arrowright'] || keys['d'] ? 1 : 0) - (keys['arrowleft'] || keys['a'] ? 1 : 0);
+  let dy = (keys['arrowdown'] || keys['s'] ? 1 : 0) - (keys['arrowup'] || keys['w'] ? 1 : 0);
+  if (dx && dy) { dx *= 0.7071; dy *= 0.7071; }
+  player.x = Math.max(14, Math.min(466, player.x + dx * sp));
+  player.y = Math.max(24, Math.min(628, player.y + dy * sp));
+  if (keys['shoot'] && player.shootCooldown <= 0 && !gameOver && !cleared) {
+    player.shootCooldown = 6;
+    pb(player.x - 6, player.y - 12);
+    pb(player.x + 6, player.y - 12);
+    shootSfxAlt ^= 1;
+    if (shootSfxAlt) sfx('shoot');
+  }
+}
+
+// ============================================================
+// STAGE: ENEMY SPAWNING (10 waves, ticks 0-7200)
+// ============================================================
+function spawnVial(x) {
+  entities.push({ kind: 'vial', x: x, baseX: x, y: -26, sway: 0.022 + rng.next() * 0.012, ph: rng.range(0, TAU), vy: 0.95 + rng.next() * 0.35, hp: 14, maxHp: 14, r: 13, ft: rng.int(46, 84), val: 300, t: 0 });
+}
+function spawnAco(side, holdX, holdY, variant) {
+  entities.push({ kind: 'aco', x: side < 0 ? -24 : 504, y: holdY, holdX: holdX, holdY: holdY, state: 0, st: 0, fires: 0, variant: variant || 0, hp: 30, maxHp: 30, r: 14, val: 500, t: 0 });
+}
+function spawnSyr() {
+  entities.push({ kind: 'syr', x: rng.range(60, 420), y: -24, lock: 34, dx: 0, dy: 0, ang: Math.PI / 2, hp: 12, maxHp: 12, r: 12, val: 400, t: 0 });
+}
+function spawnThur(x, amp) {
+  entities.push({ kind: 'thur', x: x, y: 118 + rng.range(0, 36), ax: x, amp: amp, sa: rng.range(0, TAU), hp: 70, maxHp: 70, r: 16, val: 800, t: 0, ft: 20 });
+}
+function spawnPill(x, y) {
+  entities.push({ kind: 'pill', x: x, y: y, vy: 0.7, hp: 20, maxHp: 20, r: 13, val: 400, t: 0, ft: rng.int(30, 70) });
+}
+function spawnPillH(x, y, vx, vy) {
+  entities.push({ kind: 'pillh', x: x, y: y, vx: vx, vy: vy, hp: 8, maxHp: 8, r: 9, val: 150, t: 0 });
+}
+function spawnIv(x, hy) {
+  entities.push({ kind: 'iv', x: x, y: -30, hy: hy, gx: rng.range(110, 370), gd: (rng.next() < 0.5 ? -1 : 1) * 0.5, hp: 45, maxHp: 45, r: 15, val: 700, t: 0, ft: 40 });
+}
+function spawnCan(x) {
+  entities.push({ kind: 'can', x: x, y: 84 + rng.range(0, 26), hp: 80, maxHp: 80, r: 16, val: 900, t: 0, ft: 30 + rng.int(0, 40), gap: rng.range(70, 410) });
+}
+
+function spawnStage(t) {
+  waveName = 'Approach';
+  for (const w of WAVES) { if (t >= w.a && t < w.b) { waveName = w.name; break; } }
+  if (t >= STAGE_DIALOGUE_TICK) return;
+  // W1 Glass Harvest: two descending vial columns
+  if (t >= 40 && t < 680 && t % 70 === 0) {
+    const c = (t / 70) | 0;
+    spawnVial(80 + (c % 3) * 80 + rng.range(-12, 12));
+    spawnVial(320 + (c % 3) * 54 + rng.range(-12, 12));
+  }
+  // W2 The Procession: alternating hooded acolytes
+  if (t >= 720 && t < 1440 && t % 150 === 0) {
+    const k = (t / 150) | 0;
+    spawnAco(k % 2 ? 1 : -1, k % 2 ? 380 - (k % 3) * 60 : 100 + (k % 3) * 60, 96 + ((k >> 1) % 3) * 36, 0);
+  }
+  if (t >= 720 && t < 1440 && t % 150 === 75) spawnVial(rng.range(80, 400));
+  // W3 Needle Liturgy: locking syringes
+  if (t >= 1460 && t < 2100 && t % 55 === 0) spawnSyr();
+  if (t >= 1460 && t < 2100 && t % 130 === 90) spawnVial(rng.range(60, 420));
+  // W4 Swinging Censers
+  if (t === 2180) spawnThur(150, 95);
+  if (t === 2560) spawnThur(330, 95);
+  if (t >= 2200 && t < 2860 && t % 140 === 60) spawnVial(rng.range(60, 420));
+  // W5 Capsule Choir: pill rows (split on death)
+  if (t === 2920) { for (let k = 0; k < 4; k++) spawnPill(80 + k * 100, -24 - k * 14); }
+  if (t === 3200) { for (let k = 0; k < 4; k++) spawnPill(60 + k * 110, -24 - k * 14); }
+  if (t === 3460) { for (let k = 0; k < 3; k++) spawnPill(110 + k * 130, -24 - k * 14); }
+  // W6 Saline Veils: IV drip curtains
+  if (t === 3680) spawnIv(90, 150);
+  if (t === 3830) spawnIv(240, 190);
+  if (t === 3980) spawnIv(390, 150);
+  if (t === 4130) spawnIv(160, 120);
+  // W7 Combined Rite
+  if (t >= 4420 && t < 5100 && t % 130 === 0) {
+    const k = (t / 130) | 0;
+    spawnAco(k % 2 ? 1 : -1, k % 2 ? 400 - (k % 3) * 70 : 80 + (k % 3) * 70, 90 + ((k >> 1) % 3) * 40, 1);
+  }
+  if (t >= 4460 && t < 5060 && t % 95 === 45) spawnVial(rng.range(60, 420));
+  // W8 Fumes of Penance: gas canister walls
+  if (t === 5180) spawnCan(70);
+  if (t === 5330) spawnCan(240);
+  if (t === 5480) spawnCan(410);
+  if (t >= 5200 && t < 5860 && t % 160 === 80) spawnVial(rng.range(60, 420));
+  // W9 Communion Line
+  if (t === 5930) spawnThur(240, 110);
+  if (t >= 5960 && t < 6560 && t % 85 === 0) spawnSyr();
+  if (t >= 5900 && t < 6560 && t % 120 === 60) spawnVial(rng.range(60, 420));
+  // W10 Final Hymn: swarm rush, then silence after t=7040
+  if (t >= 6620 && t < 7040) {
+    if (t % 60 === 0) spawnVial(rng.range(50, 430));
+    if (t % 150 === 20) spawnAco(((t / 150) | 0) % 2 ? 1 : -1, rng.range(90, 390), rng.range(90, 170), ((t / 150) | 0) % 2);
+    if (t % 180 === 80) spawnPill(rng.range(70, 410), -24);
+    if (t % 110 === 50) spawnSyr();
+  }
+}
+
+// ============================================================
+// STAGE: ENEMY BEHAVIOR
+// ============================================================
+function fireAco(e) {
+  if (e.variant === 1) { fanAim(e.x, e.y, 3, 0.22, 2.6, 'orb'); ring(e.x, e.y, 8, 1.5, 'orb', e.fires * 0.4); }
+  else { ring(e.x, e.y, 10, 1.9, 'orb', e.fires * 0.31); }
+}
+function updateEnemies() {
+  for (let i = entities.length - 1; i >= 0; i--) {
+    const e = entities[i];
+    e.t++;
+    let dead = false;
+    switch (e.kind) {
+      case 'vial':
+        e.y += e.vy;
+        e.x = e.baseX + Math.sin(e.t * e.sway + e.ph) * 30;
+        if (--e.ft <= 0 && e.y > 0 && e.y < 520) {
+          e.ft = 95;
+          aimedAt(e.x, e.y + 8, 2.1, 'drop');
+          if (e.t > 200) aimedAt(e.x, e.y + 8, 1.7, 'drop');
+        }
+        if (e.y > 700) dead = true;
+        break;
+      case 'aco':
+        if (e.state === 0) {
+          e.x += (e.holdX > e.x ? 2.4 : -2.4);
+          if (Math.abs(e.x - e.holdX) < 5) { e.x = e.holdX; e.state = 1; e.st = 0; }
+        } else if (e.state === 1) {
+          e.st++;
+          if (e.st === 50) { fireAco(e); e.fires++; }
+          if (e.st > 110) {
+            if (e.fires >= 3) { e.state = 2; }
+            else { e.state = 0; e.holdX = 240 + (240 - e.holdX) * 0.5 + rng.range(-40, 40); e.holdY = Math.min(200, e.holdY + 34); }
+          }
+        } else {
+          e.x += (e.x < 240 ? -3.2 : 3.2); e.y -= 0.6;
+          if (e.x < -40 || e.x > 520) dead = true;
+        }
+        break;
+      case 'syr':
+        if (e.lock > 0) {
+          e.lock--; e.y += 0.8;
+          if (e.lock === 0) {
+            const a = Math.atan2(player.y - e.y, player.x - e.x), sp = 5.2;
+            e.dx = Math.cos(a) * sp; e.dy = Math.sin(a) * sp; e.ang = a;
+          }
+        } else {
+          e.x += e.dx; e.y += e.dy;
+          e.ang = Math.atan2(e.dy, e.dx);
+          if (e.t % 4 === 0) eb(e.x - Math.cos(e.ang) * 10, e.y - Math.sin(e.ang) * 10, rng.range(-0.2, 0.2), 0.9, 'trail');
+        }
+        if (e.y > 720 || e.x < -60 || e.x > 540) dead = true;
+        break;
+      case 'thur':
+        e.x = e.ax + Math.sin(e.t * 0.02) * e.amp;
+        e.sa += 0.19;
+        if (--e.ft <= 0) {
+          e.ft = 9;
+          for (let k = 0; k < 2; k++) {
+            const a = e.sa + k * Math.PI;
+            eb(e.x, e.y + 6, Math.cos(a) * 1.5, Math.sin(a) * 1.5 + 0.35, 'smoke', { ang: a });
+          }
+        }
+        if (e.t > 760) { e.y -= 0.7; if (e.y < -50) dead = true; }
+        break;
+      case 'pill':
+        e.y += e.vy;
+        e.x += Math.sin(e.t * 0.02) * 0.4;
+        if (--e.ft <= 0) { e.ft = 80; aimedAt(e.x, e.y + 8, 2.3, 'cap'); }
+        if (e.y > 700) dead = true;
+        break;
+      case 'pillh':
+        e.x += e.vx; e.y += e.vy;
+        if (e.t === 24 || e.t === 70) aimedAt(e.x, e.y, 2.5, 'cap');
+        if (e.y > 700 || e.x < -30 || e.x > 510) dead = true;
+        break;
+      case 'iv':
+        if (e.y < e.hy) e.y += 0.8;
+        e.gx += e.gd;
+        if (e.gx < 100 || e.gx > 380) e.gd *= -1;
+        if (--e.ft <= 0 && e.y >= e.hy) {
+          e.ft = 105;
+          for (let x = Math.max(10, e.gx - 88); x <= Math.min(470, e.gx + 88); x += 22) {
+            if (Math.abs(x - e.gx) < 44) continue;
+            eb(x, -12, 0, 1.35, 'drop');
+          }
+        }
+        if (e.t % 45 === 25 && e.y >= e.hy) aimedAt(e.x, e.y + 10, 2.2, 'drop');
+        if (e.t > 900) { e.y -= 0.6; if (e.y < -40) dead = true; }
+        break;
+      case 'can':
+        if (--e.ft <= 0) {
+          e.ft = 130;
+          e.gap = (e.gap + 41) % 480;
+          const g = 20 + e.gap;
+          for (let x = 14; x <= 466; x += 26) {
+            if (Math.abs(x - g) < 52) continue;
+            eb(x, -14, 0, 1.45, 'puff');
+          }
+        }
+        if (e.t % 60 === 30) aimedAt(e.x, e.y + 12, 2.0, 'puff');
+        if (e.t > 1100) { e.y -= 0.5; if (e.y < -40) dead = true; }
+        break;
+    }
+    if (dead) entities.splice(i, 1);
+  }
+}
+function killEnemy(e, idx) {
+  score += e.val;
+  addSpark(e.x, e.y, e.kind === 'aco' ? COL.violet : (e.kind === 'thur' ? COL.gold : COL.green), 10, 2.6);
+  addRing(e.x, e.y, e.kind === 'thur' ? COL.gold : '#9dffb0', 6, 40, 26);
+  boomSfx();
+  if (e.kind === 'pill') {
+    spawnPillH(e.x - 8, e.y, -2.2, 1.4);
+    spawnPillH(e.x + 8, e.y, 2.2, 1.4);
+  }
+  entities.splice(idx, 1);
+}
+
+// ============================================================
+// DIALOGUE & BOSS FLOW
+// ============================================================
+function startDialogue() {
+  dialogueState.active = true;
+  dialogueState.lineIndex = 0;
+  dialogueState.timer = 0;
+  dialogueState.prevShoot = false;
+  dialogueState.lines = DIALOGUE.map(d => ({ who: d.who, text: d.text }));
+  currentAttackName = 'The Keeper Descends';
+  for (const e of entities) addSpark(e.x, e.y, COL.violet, 6, 2.2);
+  entities.length = 0;
+  convertBullets();
+  sfx('roar');
+}
+function startBossFight() {
+  boss.active = true;
+  boss.x = 240; boss.y = -50;
+  boss.phase = 0; boss.timer = 0;
+  bossPhase = 0; phaseT = 0; transT = 80; breakT = 0;
+  bossInvuln = true; boss.chalice = 0; boss.orbA = 0;
+  boss.maxHp = ATTACKS[0].hp;
+  boss.hp = ATTACKS[0].hp; // HP pools tuned (with 900 DPS player shot) for a ~100s fight
+  currentAttackName = ATTACKS[0].name;
+  sfx('roar');
+}
+function breakPhase() {
+  bossInvuln = true;
+  breakT = 50;
+  score += 15000;
+  currentAttackName = ATTACKS[bossPhase].tag === 'S' ? 'Spell Card Break!' : 'Attack Break!';
+  addRing(boss.x, boss.y, COL.gold, 10, 90, 40);
+  addSpark(boss.x, boss.y, COL.gold, 20, 3.4);
+  convertBullets();
+  sfx('break');
+}
+function nextPhase() {
+  bossPhase++;
+  if (bossPhase >= ATTACKS.length) {
+    cleared = true;
+    clearTime = stageTime;
+    score += Math.max(0, player.lives) * 20000;
+    addRing(boss.x, boss.y, COL.gold, 10, 160, 60);
+    addSpark(boss.x, boss.y, '#ffffff', 30, 4);
+    convertBullets();
+    boss.active = false;
+    currentAttackName = 'STAGE CLEARED';
+    sfx('clear');
+    return;
+  }
+  boss.hp = ATTACKS[bossPhase].hp;
+  boss.maxHp = ATTACKS[bossPhase].hp;
+  transT = 45; phaseT = 0;
+  bossInvuln = true; boss.chalice = 0;
+  currentAttackName = ATTACKS[bossPhase].name;
+}
+function updateBoss() {
+  boss.timer = phaseT;
+  if (breakT > 0) {
+    breakT--;
+    if (breakT % 8 === 0) addSpark(boss.x + rng.range(-20, 20), boss.y + rng.range(-24, 24), COL.gold, 4, 2.4);
+    if (breakT === 0) nextPhase();
+    return;
+  }
+  if (transT > 0) {
+    transT--;
+    bossInvuln = true;
+    boss.y += (118 - boss.y) * 0.08;
+    boss.x += (240 - boss.x) * 0.06;
+    if (transT === 0) { bossInvuln = false; phaseT = 0; sfx('roar'); }
+    return;
+  }
+  phaseT++;
+  bossInvuln = false;
+  BOSS_PATTERNS[bossPhase](phaseT);
+  const A = ATTACKS[bossPhase];
+  if (boss.hp <= 0 || phaseT >= A.dur) breakPhase();
+}
+
+// ============================================================
+// BOSS ATTACK PATTERNS (order: NS, S, NS, S, NS, S)
+// ============================================================
+const BOSS_PATTERNS = [
+  // 0 NS "Radiance of the Golden Wafer": rotating wafer rings + aimed needle fans
+  function (t) {
+    boss.x = 240 + Math.sin(t * 0.010) * 70;
+    boss.y = 118 + Math.sin(t * 0.017) * 16;
+    if (t % 45 === 0) ring(boss.x, boss.y, 22, 1.7, 'wafer', t * 0.0042);
+    if (t % 20 === 0) fanAim(boss.x, boss.y + 20, 3, 0.18, 3.4, 'needle');
+    if (t % 300 === 150) ring(boss.x, boss.y, 12, 0.9, 'cross', rng.next() * TAU);
+  },
+  // 1 S "Clarity Sign - Chalice of Crimson Communion":
+  // wine pours from the chalice in 180t bursts with 120t refill breathers;
+  // gold bubbles rise from below to weave between.
+  function (t) {
+    boss.x = 240 + Math.sin(t * 0.006) * 40;
+    boss.y = 108 + Math.sin(t * 0.013) * 20;
+    const cyc = t % 300, pour = cyc < 180;
+    boss.chalice = pour ? Math.max(0, 1 - cyc / 180) : Math.min(1, (cyc - 180) / 120);
+    if (pour) {
+      if (t % 4 === 0) {
+        const s = (t % 8 < 4) ? -26 : 26;
+        eb(boss.x + s, boss.y - 44, rng.range(-0.35, 0.35), 1.28, 'wine');
+      }
+      if (t % 12 === 6) eb(24 + rng.next() * 432, 664, 0, -1.15, 'bubble');
+    }
+    if (t % 90 === 45) ring(boss.x, boss.y, 8, 0.85, 'wafer', t * 0.011);
+  },
+  // 2 NS "Thurible Spiral - Incense of the Deep": twin orbiting censers,
+  // six-arm smoke spiral + aimed gold cross bursts + wafer rings.
+  function (t) {
+    boss.x = 240 + Math.sin(t * 0.004) * 30;
+    boss.y = 116 + Math.sin(t * 0.010) * 10;
+    boss.orbA = t * 0.045;
+    if (t % 9 === 0) {
+      for (let s = 0; s < 2; s++) {
+        const ox = boss.x + Math.cos(boss.orbA + s * Math.PI) * 56;
+        const oy = boss.y + Math.sin(boss.orbA + s * Math.PI) * 56;
+        for (let k = 0; k < 3; k++) {
+          const a = t * 0.19 + k * TAU / 3 + s * Math.PI;
+          eb(ox, oy, Math.cos(a) * 1.5, Math.sin(a) * 1.5 + 0.25, 'smoke', { ang: a });
+        }
+      }
+    }
+    if (t % 100 === 50) fanAim(boss.x, boss.y + 18, 5, 0.16, 2.6, 'cross');
+    if (t % 240 === 120) ring(boss.x, boss.y, 24, 1.15, 'wafer', t * 0.005);
+  },
+  // 3 S "Vesper Hymn - Stained Glass Cathedral": orbiting, breathing glass
+  // rings (dance routes) + telegraphed light-shaft columns with safe gaps.
+  function (t) {
+    boss.x = 240 + Math.sin(t * 0.008) * 26;
+    boss.y = 128 + Math.sin(t * 0.015) * 12;
+    if (t % 120 === 0 && t < 760) {
+      const dir = (((t / 120) | 0) % 2) ? 1 : -1;
+      for (let k = 0; k < 26; k++) {
+        const a = k * TAU / 26 + rng.range(-0.02, 0.02);
+        eb(240, 130, 0, 0, 'glass', { orbit: 1, cx: 240, cy: 130, baseR: 96, amp: 44, ph: k * 0.6 + t, av: dir * (0.0075 + (k % 3) * 0.0012), ang: a, ci: k % 4, life: 520, rv: 0.011 });
+      }
+    }
+    if ((t + 30) % 100 === 0) addGlint(SHAFT_X[(((t + 30) / 100) | 0) % 5]);
+    if (t % 100 === 0) {
+      const gx = SHAFT_X[((t / 100) | 0) % 5];
+      for (let x = 60; x <= 420; x += 45) {
+        if (Math.abs(x - gx) < 52) continue;
+        eb(x, -12, 0, 2.2, 'needle');
+      }
+    }
+    if (t % 150 === 75) fanAim(boss.x, boss.y + 16, 3, 0.14, 2.0, 'wafer');
+  },
+  // 4 NS "Crozier Barrage - Light of the Flock": sweeping boss, dense aimed
+  // 5-way needle fans + crozier wafer streams + gap curtains.
+  function (t) {
+    boss.x = 240 + Math.sin(t * 0.011) * 150;
+    boss.y = 108 + Math.sin(t * 0.02) * 10;
+    if (t % 14 === 0) fanAim(boss.x, boss.y + 18, 5, 0.17, 3.7, 'needle');
+    if (t % 50 === 0) { for (let k = -1; k <= 1; k++) eb(boss.x + k * 12, boss.y - 36, k * 0.5, 2.4, 'wafer'); }
+    if (t % 90 === 45) {
+      const g = 40 + (((t / 90) * 83) % 400);
+      for (let x = 14; x <= 466; x += 26) {
+        if (Math.abs(x - g) < 50) continue;
+        eb(x, -14, 0, 1.5, 'smoke');
+      }
+    }
+  },
+  // 5 S "Communion - Blood of the Martyr, Memory of Eleven" (FINAL):
+  // rotating red cross-arms + aimed wafers + telegraphed memory shards;
+  // every 360t cycle holds a 90t calm window (chalice refills).
+  function (t) {
+    boss.x = 240 + Math.sin(t * 0.008) * 50;
+    boss.y = 118 + Math.sin(t * 0.013) * 14;
+    const c = t % 360, calm = c >= 270;
+    boss.chalice = calm ? Math.min(1, (c - 270) / 90) : Math.max(0, 1 - c / 270);
+    if (!calm && t > 60 && t % 5 === 0) {
+      const a = t * 0.020;
+      for (let k = 0; k < 4; k++) {
+        const aa = a + k * Math.PI / 2;
+        eb(boss.x, boss.y, Math.cos(aa) * 1.8, Math.sin(aa) * 1.8, 'wine', { ang: aa });
+      }
+    }
+    if (!calm && t > 330 && t % 26 === 13) fanAim(boss.x, boss.y + 16, 2, 0.12, 2.8, 'wafer');
+    if (t > 620 && t % 110 === 60) {
+      const a = Math.atan2(player.y - boss.y, player.x - boss.x);
+      addTele(player.x, player.y, a);
+    }
+    if (calm && t % 60 === 0) ring(boss.x, boss.y, 10, 0.62, 'wafer', t * 0.013);
+  }
+];
+
+// ============================================================
+// BULLET & PARTICLE UPDATES
+// ============================================================
+function updateBullets() {
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.t++;
+    if (b.orbit) {
+      b.ang += b.av;
+      const R = b.baseR + Math.sin(b.t * b.rv + b.ph) * b.amp;
+      b.x = b.cx + Math.cos(b.ang) * R;
+      b.y = b.cy + Math.sin(b.ang) * R;
+      if (--b.life <= 0) bullets.splice(i, 1);
+      continue;
+    }
+    b.x += b.vx; b.y += b.vy;
+    if (b.x < -50 || b.x > 530 || b.y < -70 || b.y > 710) bullets.splice(i, 1);
+  }
+}
+function updateParts() {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life--;
+    if (p.k === 's') { p.x += p.vx; p.y += p.vy; p.vx *= 0.93; p.vy *= 0.93; }
+    else if (p.k === 'st') { p.x += p.vx; p.y += p.vy; }
+    else if (p.k === 't' && p.life <= 0 && boss.active && !cleared) {
+      for (let k = -1; k <= 1; k++) {
+        const a = p.a + k * 0.10;
+        eb(boss.x, boss.y, Math.cos(a) * 5.2, Math.sin(a) * 5.2, 'mem', { ang: a });
+      }
+      sfx('tele');
+    }
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+}
+
+// ============================================================
+// COLLISIONS & PLAYER DEATH
+// ============================================================
+function killPlayer() {
+  sfx('death');
+  addSpark(player.x, player.y, COL.cyan, 16, 3.2);
+  addRing(player.x, player.y, COL.cyan, 8, 64, 30);
+  convertBullets();
+  player.lives--;
+  if (player.lives < 0) {
+    gameOver = true;
+    overTime = stageTime;
+    currentAttackName = '- GAME OVER -';
+  } else {
+    player.invuln = 170;
+    player.x = 240; player.y = 560;
+  }
+}
+function updateCollisions() {
+  // player shots vs boss & enemies
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    if (b.hostile) continue;
+    let hit = false;
+    if (boss.active && !bossInvuln && breakT === 0) {
+      const dx = b.x - boss.x, dy = b.y - boss.y, rr = boss.r + b.r;
+      if (dx * dx + dy * dy < rr * rr) {
+        boss.hp -= 45; score += 45; hit = true;
+        addSpark(b.x, b.y, COL.gold, 2, 1.6);
+      }
+    }
+    if (!hit) {
+      for (let j = entities.length - 1; j >= 0; j--) {
+        const e = entities[j];
+        const dx = b.x - e.x, dy = b.y - e.y, rr = e.r + b.r;
+        if (dx * dx + dy * dy < rr * rr) {
+          e.hp -= 45; hit = true;
+          addSpark(b.x, b.y, '#bff7ff', 2, 1.5);
+          if (e.hp <= 0) killEnemy(e, j);
+          break;
+        }
+      }
+    }
+    if (hit) bullets.splice(i, 1);
+  }
+  if (player.invuln > 0 || gameOver || cleared) return;
+  // hostile bullets vs player hitbox
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    if (!b.hostile) continue;
+    const dx = b.x - player.x, dy = b.y - player.y, rr = b.r + player.hitbox;
+    if (dx * dx + dy * dy < rr * rr) { killPlayer(); return; }
+  }
+  // enemy bodies vs player
+  for (const e of entities) {
+    const dx = e.x - player.x, dy = e.y - player.y, rr = e.r * 0.8 + player.hitbox;
+    if (dx * dx + dy * dy < rr * rr) { killPlayer(); return; }
+  }
+  // boss body vs player
+  if (boss.active && !bossInvuln && breakT === 0) {
+    const dx = boss.x - player.x, dy = boss.y - player.y, rr = boss.r + player.hitbox;
+    if (dx * dx + dy * dy < rr * rr) killPlayer();
+  }
+}
+
+// ============================================================
+// RENDERING
+// ============================================================
+function drawBG() {
+  // scrolling lab grid
+  ctx.strokeStyle = 'rgba(70,95,160,0.10)'; ctx.lineWidth = 1;
+  const off = (stageTime * 0.4) % 64;
+  ctx.beginPath();
+  for (let x = 32; x < 480; x += 64) { ctx.moveTo(x, 0); ctx.lineTo(x, 640); }
+  for (let y = -64 + off; y < 640; y += 64) { ctx.moveTo(0, y); ctx.lineTo(480, y); }
+  ctx.stroke();
+  // side pipes with flanges
+  ctx.fillStyle = 'rgba(40,52,86,0.5)';
+  ctx.fillRect(18, 0, 10, 640); ctx.fillRect(452, 0, 10, 640);
+  ctx.fillStyle = 'rgba(70,90,140,0.35)';
+  const poff = (stageTime * 0.8) % 96;
+  for (let y = -96 + poff; y < 640; y += 96) { ctx.fillRect(16, y, 14, 6); ctx.fillRect(450, y, 14, 6); }
+  // rising reagent bubbles
+  for (let i = 0; i < 10; i++) {
+    const sp = 0.35 + (i % 3) * 0.14;
+    const yy = 640 - ((stageTime * sp + i * 67) % 720);
+    const xx = 40 + (i * 103) % 400 + Math.sin((stageTime + i * 40) * 0.02) * 14;
+    ctx.fillStyle = 'rgba(90,200,255,0.07)';
+    ctx.beginPath(); ctx.arc(xx, yy, 4 + (i % 3) * 2, 0, TAU); ctx.fill();
+  }
+  // velvet backdrop cross behind the boss
+  if (boss.active) {
+    ctx.fillStyle = 'rgba(120,18,42,0.10)';
+    ctx.fillRect(200, 60, 80, 460);
+    ctx.fillRect(120, 140, 240, 80);
+  }
+  // spell tint
+  if (boss.active && bossPhase >= 0 && bossPhase < 6 && ATTACKS[bossPhase].tag === 'S') {
+    ctx.fillStyle = 'rgba(90,10,30,0.10)';
+    ctx.fillRect(0, 0, 480, 640);
+  }
+  // floor haze
+  const g = ctx.createLinearGradient(0, 540, 0, 640);
+  g.addColorStop(0, 'rgba(20,30,60,0)');
+  g.addColorStop(1, 'rgba(16,24,52,0.55)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 540, 480, 100);
+}
+function drawChalice(x, y, fill) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.shadowColor = COL.gold; ctx.shadowBlur = 12;
+  ctx.strokeStyle = COL.gold; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-16, -12); ctx.quadraticCurveTo(-12, 8, 0, 10); ctx.quadraticCurveTo(12, 8, 16, -12); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, 10); ctx.lineTo(0, 22); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-9, 22); ctx.lineTo(9, 22); ctx.stroke();
+  // glowing contents scale with fill level
+  ctx.shadowColor = COL.wine; ctx.shadowBlur = 10;
+  ctx.globalAlpha = Math.max(0.12, fill);
+  ctx.fillStyle = COL.wine;
+  ctx.beginPath(); ctx.arc(0, 0 + (1 - fill) * 2, 5 + 6 * fill, 0, TAU); ctx.fill();
+  if (fill > 0.85) {
+    ctx.fillStyle = '#ffd9df';
+    ctx.beginPath(); ctx.arc(0, -2, 2.5 + Math.sin(currentTick * 0.3) * 1, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+function drawBoss() {
+  if (!boss.active) return;
+  const x = boss.x, y = boss.y;
+  const blink = bossInvuln && (currentTick % 10 < 5);
+  ctx.save();
+  if (blink) ctx.globalAlpha = 0.55;
+  // aura
+  ctx.shadowColor = '#ff3355'; ctx.shadowBlur = 26;
+  ctx.fillStyle = 'rgba(120,16,44,0.35)';
+  ctx.beginPath(); ctx.arc(x, y + 6, 34 + Math.sin(currentTick * 0.05) * 3, 0, TAU); ctx.fill();
+  // rotating dashed halo
+  ctx.shadowColor = COL.gold; ctx.shadowBlur = 14;
+  ctx.strokeStyle = COL.gold; ctx.lineWidth = 2.4;
+  ctx.setLineDash([9, 7]);
+  ctx.save(); ctx.translate(x, y - 26); ctx.rotate(currentTick * 0.012);
+  ctx.beginPath(); ctx.arc(0, 0, 22, 0, TAU); ctx.stroke();
+  ctx.restore();
+  ctx.setLineDash([]);
+  // velvet robe silhouette
+  ctx.shadowColor = '#d81f45'; ctx.shadowBlur = 18;
+  ctx.fillStyle = COL.velvet;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 18);
+  ctx.quadraticCurveTo(x + 22, y - 4, x + 26, y + 36);
+  ctx.lineTo(x - 26, y + 36);
+  ctx.quadraticCurveTo(x - 22, y - 4, x, y - 18);
+  ctx.closePath(); ctx.fill();
+  // gold stole strips
+  ctx.shadowColor = COL.gold; ctx.shadowBlur = 8;
+  ctx.fillStyle = COL.goldDeep;
+  ctx.fillRect(x - 9, y - 10, 4.5, 44);
+  ctx.fillRect(x + 4.5, y - 10, 4.5, 44);
+  // chest cross
+  ctx.fillStyle = COL.gold;
+  ctx.fillRect(x - 2, y + 2, 4, 14);
+  ctx.fillRect(x - 6, y + 6, 12, 4);
+  // head, hair, glowing eyes
+  ctx.shadowColor = '#ffd9a0'; ctx.shadowBlur = 8;
+  ctx.fillStyle = '#e8c9a8';
+  ctx.beginPath(); ctx.arc(x, y - 26, 9, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#cfd4dd';
+  ctx.beginPath(); ctx.arc(x, y - 29, 8.4, Math.PI, 0); ctx.fill();
+  ctx.shadowColor = COL.gold; ctx.shadowBlur = 6;
+  ctx.fillStyle = COL.gold;
+  ctx.fillRect(x - 4.5, y - 27, 2.6, 1.8);
+  ctx.fillRect(x + 2, y - 27, 2.6, 1.8);
+  // crozier
+  ctx.shadowColor = COL.gold; ctx.shadowBlur = 10;
+  ctx.strokeStyle = COL.goldDeep; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(x + 28, y + 34); ctx.lineTo(x + 34, y - 40); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x + 34, y - 46, 6, 0, TAU); ctx.stroke();
+  ctx.fillStyle = COL.gold;
+  ctx.fillRect(x + 31.5, y - 56, 5, 14);
+  ctx.fillRect(x + 28, y - 52, 12, 4);
+  // chalice on spells 2 and 6
+  if (bossPhase === 1 || bossPhase === 5) drawChalice(x, y - 58, boss.chalice || 0);
+  // orbiting censers on nonspell 3
+  if (bossPhase === 2) {
+    for (let s = 0; s < 2; s++) {
+      const a = (boss.orbA || 0) + s * Math.PI;
+      const ox = x + Math.cos(a) * 56, oy = y + Math.sin(a) * 56;
+      ctx.shadowColor = COL.gold; ctx.shadowBlur = 10;
+      ctx.strokeStyle = 'rgba(230,180,60,0.75)'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(ox, oy); ctx.stroke();
+      ctx.fillStyle = COL.goldDeep;
+      ctx.beginPath(); ctx.arc(ox, oy, 8, 0, TAU); ctx.fill();
+      ctx.fillStyle = COL.gold;
+      ctx.beginPath(); ctx.arc(ox, oy, 4, 0, TAU); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+function drawEnemies() {
+  for (const e of entities) {
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    switch (e.kind) {
+      case 'vial': {
+        ctx.rotate(Math.sin(e.t * 0.05) * 0.15);
+        ctx.shadowColor = COL.green; ctx.shadowBlur = 10;
+        ctx.fillStyle = 'rgba(210,255,225,0.28)';
+        ctx.fillRect(-6, -14, 12, 28);
+        const lh = 6 + 8 * (e.hp / e.maxHp);
+        ctx.fillStyle = 'rgba(93,255,138,0.9)';
+        ctx.fillRect(-5, 12 - lh, 10, lh);
+        ctx.fillStyle = '#c8ffd8';
+        ctx.fillRect(-7, -16, 14, 4);
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(220,255,235,0.8)'; ctx.lineWidth = 1.2;
+        ctx.strokeRect(-6, -14, 12, 28);
+        break;
+      }
+      case 'aco': {
+        ctx.shadowColor = COL.violet; ctx.shadowBlur = 12;
+        ctx.fillStyle = '#2a2140';
+        ctx.beginPath(); ctx.moveTo(0, -16); ctx.quadraticCurveTo(12, -6, 10, 14); ctx.lineTo(-10, 14); ctx.quadraticCurveTo(-12, -6, 0, -16); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = COL.violet;
+        ctx.beginPath(); ctx.arc(0, -4, 4.2, 0, TAU); ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = COL.goldDeep; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(-7, 10); ctx.lineTo(7, 10); ctx.stroke();
+        break;
+      }
+      case 'syr': {
+        if (e.lock > 0) {
+          ctx.shadowBlur = 0;
+          ctx.strokeStyle = 'rgba(255,120,120,0.5)';
+          ctx.setLineDash([4, 5]);
+          ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(player.x - e.x, player.y - e.y); ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.rotate(e.ang);
+        ctx.shadowColor = '#ffd9a0'; ctx.shadowBlur = 8;
+        ctx.fillStyle = '#e8eef6';
+        ctx.fillRect(-9, -5, 14, 10);
+        ctx.fillStyle = 'rgba(93,255,138,0.9)';
+        ctx.fillRect(-8, -3.5, 10, 7);
+        ctx.fillStyle = '#9fb4d8';
+        ctx.fillRect(-12, -6, 4, 12);
+        ctx.strokeStyle = '#dfe9ff'; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(5, 0); ctx.lineTo(13, 0); ctx.stroke();
+        break;
+      }
+      case 'thur': {
+        ctx.shadowColor = COL.gold; ctx.shadowBlur = 10;
+        ctx.strokeStyle = 'rgba(230,180,60,0.6)'; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(0, -46); ctx.lineTo(0, -10); ctx.stroke();
+        ctx.fillStyle = COL.goldDeep;
+        ctx.beginPath(); ctx.arc(0, 0, 9, 0, TAU); ctx.fill();
+        ctx.fillStyle = COL.gold;
+        ctx.beginPath(); ctx.arc(0, 0, 5, 0, TAU); ctx.fill();
+        ctx.shadowColor = '#ff9d5c'; ctx.shadowBlur = 8;
+        ctx.fillStyle = 'rgba(255,160,90,0.8)';
+        ctx.beginPath(); ctx.arc(0, 0, 2.5, 0, TAU); ctx.fill();
+        break;
+      }
+      case 'pill': case 'pillh': {
+        ctx.rotate(e.t * 0.02);
+        ctx.shadowColor = COL.amber; ctx.shadowBlur = 8;
+        ctx.fillStyle = '#ffcf6b';
+        ctx.fillRect(-9, -5, 9, 10);
+        ctx.fillStyle = '#fff1d0';
+        ctx.fillRect(0, -5, 9, 10);
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(255,240,210,0.85)'; ctx.lineWidth = 1.2;
+        ctx.strokeRect(-9, -5, 18, 10);
+        ctx.strokeStyle = 'rgba(120,90,40,0.6)';
+        ctx.beginPath(); ctx.moveTo(0, -5); ctx.lineTo(0, 5); ctx.stroke();
+        break;
+      }
+      case 'iv': {
+        ctx.shadowColor = COL.green; ctx.shadowBlur = 8;
+        ctx.strokeStyle = '#cfd8e8'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(0, -18); ctx.lineTo(0, 26); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-8, 26); ctx.lineTo(8, 26); ctx.stroke();
+        ctx.fillStyle = 'rgba(210,255,225,0.3)';
+        ctx.fillRect(-9, -16, 18, 24);
+        ctx.fillStyle = 'rgba(93,255,138,0.85)';
+        ctx.fillRect(-8, -4, 16, 10);
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(220,255,235,0.7)'; ctx.lineWidth = 1;
+        ctx.strokeRect(-9, -16, 18, 24);
+        const drip = (e.t % 40) / 40;
+        ctx.fillStyle = 'rgba(93,255,138,0.8)';
+        ctx.beginPath(); ctx.arc(0, 26 + drip * 14, 2, 0, TAU); ctx.fill();
+        break;
+      }
+      case 'can': {
+        ctx.shadowColor = '#ffd27f'; ctx.shadowBlur = 10;
+        ctx.fillStyle = '#5a6272';
+        ctx.fillRect(-10, -16, 20, 30);
+        ctx.fillStyle = COL.amber;
+        ctx.fillRect(-10, -6, 20, 4);
+        ctx.fillRect(-10, 2, 20, 4);
+        ctx.fillStyle = '#8f98a8';
+        ctx.fillRect(-5, -20, 10, 5);
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(230,240,255,0.5)'; ctx.lineWidth = 1;
+        ctx.strokeRect(-10, -16, 20, 30);
+        break;
+      }
+    }
+    ctx.restore();
+    // hp bar for elites
+    if ((e.kind === 'thur' || e.kind === 'iv' || e.kind === 'can' || e.kind === 'aco') && e.hp < e.maxHp) {
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(10,14,26,0.8)';
+      ctx.fillRect(e.x - 13, e.y - 24, 26, 3.5);
+      ctx.fillStyle = COL.green;
+      ctx.fillRect(e.x - 13, e.y - 24, 26 * Math.max(0, e.hp / e.maxHp), 3.5);
+    }
+  }
+}
+function drawBullets() {
+  for (const b of bullets) {
+    if (!b.hostile) continue;
+    const s = bulletSprite(b);
+    if (b.life !== undefined && b.life < 50) ctx.globalAlpha = Math.max(0.15, b.life / 50);
+    ctx.drawImage(s, b.x - s.width / 2, b.y - s.height / 2);
+    ctx.globalAlpha = 1;
+  }
+  for (const b of bullets) {
+    if (b.hostile) continue;
+    const s = SPR.pshot;
+    ctx.drawImage(s, b.x - s.width / 2, b.y - s.height / 2);
+  }
+}
+function drawParts() {
+  for (const p of parts) {
+    const lr = p.life / p.max;
+    if (p.k === 's') {
+      ctx.globalAlpha = lr;
+      ctx.shadowColor = p.col; ctx.shadowBlur = 6;
+      ctx.fillStyle = p.col;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 2.2, 0, TAU); ctx.fill();
+      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    } else if (p.k === 'r') {
+      const R = p.r0 + (1 - lr) * (p.r1 - p.r0);
+      ctx.globalAlpha = lr;
+      ctx.strokeStyle = p.col; ctx.lineWidth = 3;
+      ctx.shadowColor = p.col; ctx.shadowBlur = 10;
+      ctx.beginPath(); ctx.arc(p.x, p.y, R, 0, TAU); ctx.stroke();
+      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    } else if (p.k === 'st') {
+      ctx.globalAlpha = Math.min(1, lr * 1.6);
+      ctx.fillStyle = p.col;
+      const s = 1.6 + lr * 1.8;
+      ctx.beginPath(); ctx.moveTo(p.x, p.y - s); ctx.lineTo(p.x + s * 0.6, p.y); ctx.lineTo(p.x, p.y + s); ctx.lineTo(p.x - s * 0.6, p.y); ctx.closePath(); ctx.fill();
+      ctx.globalAlpha = 1;
+    } else if (p.k === 'g') {
+      const a = 0.16 + 0.14 * Math.sin(p.life * 0.5);
+      ctx.fillStyle = 'rgba(255,196,94,' + a.toFixed(3) + ')';
+      ctx.fillRect(p.x - 44, 0, 88, 190);
+      ctx.fillStyle = 'rgba(255,236,180,0.5)';
+      ctx.fillRect(p.x - 2, 0, 4, 190);
+    } else if (p.k === 't') {
+      const a = Math.min(1, p.life / 12);
+      ctx.globalAlpha = a;
+      ctx.strokeStyle = '#dfe9ff'; ctx.lineWidth = 1.5;
+      ctx.shadowColor = '#8fb2ff'; ctx.shadowBlur = 8;
+      ctx.strokeRect(p.x - 9, p.y - 9, 18, 18);
+      ctx.beginPath(); ctx.moveTo(p.x, p.y - 13); ctx.lineTo(p.x + 13, p.y); ctx.lineTo(p.x, p.y + 13); ctx.lineTo(p.x - 13, p.y); ctx.closePath(); ctx.stroke();
+      ctx.setLineDash([3, 6]);
+      ctx.beginPath(); ctx.moveTo(boss.x, boss.y); ctx.lineTo(p.x, p.y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    }
+  }
+}
+function drawPlayer() {
+  if (gameOver) return;
+  const x = player.x, y = player.y;
+  ctx.save();
+  if (player.invuln > 0 && currentTick % 8 < 4) ctx.globalAlpha = 0.45;
+  ctx.shadowColor = COL.cyan; ctx.shadowBlur = 14;
+  ctx.fillStyle = '#eef6ff';
+  ctx.beginPath(); ctx.moveTo(x, y - 10); ctx.lineTo(x + 7, y + 8); ctx.lineTo(x - 7, y + 8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = COL.cyan;
+  ctx.fillRect(x - 7, y - 14, 14, 4);
+  ctx.fillStyle = '#dffbff';
+  ctx.fillRect(x - 2, y - 16, 4, 6);
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(x, y - 16, 5, 0, TAU); ctx.fill();
+  ctx.fillStyle = COL.cyanSoft;
+  ctx.beginPath(); ctx.arc(x, y - 18, 5.4, Math.PI * 1.05, Math.PI * 1.95); ctx.fill();
+  ctx.shadowBlur = 0;
+  if (player.shootCooldown > 3) {
+    ctx.shadowColor = COL.cyan; ctx.shadowBlur = 10;
+    ctx.fillStyle = 'rgba(230,255,255,0.9)';
+    ctx.beginPath(); ctx.arc(x, y - 18, 3, 0, TAU); ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  if (keys['shift']) {
+    ctx.shadowColor = COL.cyan; ctx.shadowBlur = 8;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(x, y, 2.4, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(77,243,255,0.9)'; ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.arc(x, y, 6.5 + Math.sin(currentTick * 0.15) * 1.5, 0, TAU); ctx.stroke();
+  }
+  ctx.restore();
+}
+function fmtTime(t) {
+  const s = Math.max(0, Math.floor(t / 60));
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function drawHUD() {
+  ctx.fillStyle = 'rgba(3,6,18,0.6)';
+  ctx.fillRect(0, 0, 480, 44);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COL.gold;
+  ctx.font = 'bold 15px Courier New, monospace';
+  ctx.shadowColor = COL.gold; ctx.shadowBlur = 6;
+  ctx.fillText(fmtTime(stageTime), 10, 18);
+  ctx.shadowBlur = 0;
+  ctx.font = '10px Courier New, monospace';
+  ctx.fillStyle = '#cfd8ea';
+  const nm = currentAttackName.length > 62 ? currentAttackName.slice(0, 59) + '...' : currentAttackName;
+  ctx.fillText(nm, 10, 33);
+  // lives
+  ctx.textAlign = 'right';
+  ctx.font = '10px Courier New, monospace';
+  ctx.fillStyle = '#9fb2d0';
+  ctx.fillText('LIVES', 470, 12);
+  for (let i = 0; i < Math.max(0, player.lives); i++) {
+    const lx = 464 - i * 14;
+    ctx.fillStyle = COL.cyan;
+    ctx.shadowColor = COL.cyan; ctx.shadowBlur = 6;
+    ctx.beginPath(); ctx.moveTo(lx, 16); ctx.lineTo(lx + 4, 22); ctx.lineTo(lx, 28); ctx.lineTo(lx - 4, 22); ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  ctx.fillStyle = '#e8dfae';
+  ctx.font = '11px Courier New, monospace';
+  ctx.fillText(String(score).padStart(8, '0'), 470, 40);
+  ctx.textAlign = 'left';
+  // boss bar
+  if (boss.active && bossPhase >= 0 && bossPhase < 6) {
+    const A = ATTACKS[bossPhase];
+    const ratio = Math.max(0, boss.hp / boss.maxHp);
+    ctx.font = '10px Courier New, monospace';
+    ctx.fillStyle = '#ffb0c0';
+    ctx.fillText('ATTACK ' + (bossPhase + 1) + '/6  ' + (A.tag === 'S' ? 'SPELL CARD' : 'NONSPELL'), 10, 54);
+    ctx.fillStyle = 'rgba(20,10,18,0.8)';
+    ctx.fillRect(10, 58, 460, 8);
+    const g = ctx.createLinearGradient(10, 0, 470, 0);
+    g.addColorStop(0, COL.wine); g.addColorStop(1, COL.gold);
+    ctx.fillStyle = g;
+    ctx.fillRect(10, 58, 460 * ratio, 8);
+    ctx.strokeStyle = 'rgba(255,215,94,0.6)'; ctx.lineWidth = 1;
+    ctx.strokeRect(10, 58, 460, 8);
+    if (A.tag === 'S' && phaseT < 130 && transT <= 0 && breakT <= 0) {
+      const a = Math.max(0, Math.min(1, (130 - phaseT) / 40, phaseT / 20 + 0.2));
+      ctx.globalAlpha = a;
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 15px Courier New, monospace';
+      ctx.fillStyle = COL.gold;
+      ctx.shadowColor = COL.gold; ctx.shadowBlur = 10;
+      ctx.fillText('SPELL CARD - ' + A.name, 240, 92);
+      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+      ctx.textAlign = 'left';
+    }
+    if (bossPhase === 0 && transT > 0) {
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 20px Courier New, monospace';
+      ctx.fillStyle = '#ff5d78';
+      ctx.shadowColor = COL.wine; ctx.shadowBlur = 14;
+      ctx.fillText('FATHER MALACHI VESPER', 240, 300);
+      ctx.font = '12px Courier New, monospace';
+      ctx.fillStyle = COL.gold;
+      ctx.fillText('Keeper of the Crimson Communion', 240, 322);
+      ctx.shadowBlur = 0;
+      ctx.textAlign = 'left';
+    }
+  }
+  // stage title banner
+  if (stageTime < 190 && stageTime > 20 && !boss.active && !dialogueState.active) {
+    const a = Math.max(0, Math.min(1, (190 - stageTime) / 60, stageTime / 30));
+    ctx.globalAlpha = a;
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 18px Courier New, monospace';
+    ctx.fillStyle = COL.cyanSoft;
+    ctx.shadowColor = COL.cyan; ctx.shadowBlur = 10;
+    ctx.fillText('STAGE - THE REFINERY BELOW', 240, 300);
+    ctx.shadowBlur = 0;
+    ctx.font = '11px Courier New, monospace';
+    ctx.fillStyle = '#9fb2d0';
+    ctx.fillText('Meridian Institute - Unsanctioned Facility K-7', 240, 322);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = 'left';
+  }
+  // controls hint
+  if (stageTime < 300 && !boss.active && !dialogueState.active) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, (300 - stageTime) / 60));
+    ctx.textAlign = 'center';
+    ctx.font = '10px Courier New, monospace';
+    ctx.fillStyle = '#8fa3c4';
+    ctx.fillText('Arrows/WASD move - Z shoot - Shift focus - P pause', 240, 618);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = 'left';
+  }
+}
+function wrapText(txt, x, y, w, lh) {
+  const words = txt.split(' ');
+  let line = '', yy = y;
+  for (const wd of words) {
+    const test = line ? line + ' ' + wd : wd;
+    if (ctx.measureText(test).width > w) { ctx.fillText(line, x, yy); line = wd; yy += lh; }
+    else line = test;
+  }
+  ctx.fillText(line, x, yy);
+}
+function drawDialogue() {
+  ctx.fillStyle = 'rgba(2,4,12,0.45)';
+  ctx.fillRect(0, 0, 480, 640);
+  ctx.fillStyle = 'rgba(6,8,22,0.94)';
+  ctx.fillRect(14, 468, 452, 158);
+  ctx.strokeStyle = COL.goldDeep; ctx.lineWidth = 2;
+  ctx.strokeRect(14, 468, 452, 158);
+  ctx.strokeStyle = 'rgba(255,215,94,0.25)'; ctx.lineWidth = 1;
+  ctx.strokeRect(18, 472, 444, 150);
+  const d = dialogueState.lines[dialogueState.lineIndex];
+  if (!d) return;
+  const isV = d.who === 'V';
+  // portrait
+  ctx.save();
+  ctx.translate(46, 540);
+  if (isV) {
+    ctx.shadowColor = '#ff3355'; ctx.shadowBlur = 10;
+    ctx.fillStyle = COL.velvet;
+    ctx.beginPath(); ctx.moveTo(0, -24); ctx.quadraticCurveTo(20, -6, 16, 26); ctx.lineTo(-16, 26); ctx.quadraticCurveTo(-20, -6, 0, -24); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#e8c9a8';
+    ctx.beginPath(); ctx.arc(0, -8, 9, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#cfd4dd';
+    ctx.beginPath(); ctx.arc(0, -11, 8.6, Math.PI, 0); ctx.fill();
+    ctx.shadowColor = COL.gold; ctx.shadowBlur = 6;
+    ctx.fillStyle = COL.gold;
+    ctx.fillRect(-4, -9, 2.4, 1.8); ctx.fillRect(1.8, -9, 2.4, 1.8);
+    ctx.fillRect(-1.4, 6, 2.8, 10); ctx.fillRect(-4, 8.4, 8, 2.6);
+  } else {
+    ctx.shadowColor = COL.cyan; ctx.shadowBlur = 10;
+    ctx.fillStyle = '#eef6ff';
+    ctx.beginPath(); ctx.arc(0, 8, 14, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(0, -10, 9, 0, TAU); ctx.fill();
+    ctx.fillStyle = COL.cyanSoft;
+    ctx.beginPath(); ctx.arc(0, -13, 9.6, Math.PI * 1.02, Math.PI * 1.98); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#173a4a';
+    ctx.fillRect(-4, -9, 2.4, 2.4); ctx.fillRect(1.6, -9, 2.4, 2.4);
+  }
+  ctx.restore();
+  // name plate
+  ctx.font = 'bold 12px Courier New, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = isV ? COL.velvet : '#0a3a4a';
+  ctx.fillRect(84, 478, 158, 18);
+  ctx.fillStyle = isV ? '#ffb3c2' : COL.cyanSoft;
+  ctx.fillText(isV ? 'FATHER MALACHI VESPER' : 'DR. ELENA VOSS', 90, 491);
+  // typewriter text
+  ctx.font = '13px Courier New, monospace';
+  ctx.fillStyle = '#e8ecf8';
+  const shown = d.text.slice(0, Math.floor(dialogueState.timer * 2.2));
+  wrapText(shown, 90, 514, 360, 17);
+  // hint
+  ctx.textAlign = 'right';
+  ctx.font = '10px Courier New, monospace';
+  ctx.fillStyle = 'rgba(255,215,94,' + (0.4 + 0.4 * Math.sin(currentTick * 0.1)).toFixed(3) + ')';
+  ctx.fillText('Z / SPACE - next  (' + (dialogueState.lineIndex + 1) + '/' + dialogueState.lines.length + ')', 456, 616);
+  ctx.textAlign = 'left';
+}
+function drawEndScreen(win) {
+  ctx.fillStyle = win ? 'rgba(2,8,20,0.55)' : 'rgba(30,2,8,0.6)';
+  ctx.fillRect(0, 0, 480, 640);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 30px Courier New, monospace';
+  ctx.shadowBlur = 16;
+  ctx.shadowColor = win ? COL.gold : COL.wine;
+  ctx.fillStyle = win ? COL.gold : '#ff4d66';
+  ctx.fillText(win ? 'STAGE CLEARED' : 'GAME OVER', 240, 250);
+  ctx.shadowBlur = 0;
+  ctx.font = '13px Courier New, monospace';
+  ctx.fillStyle = '#dfe6f4';
+  ctx.fillText('Time: ' + fmtTime(win ? clearTime : overTime) + '    Score: ' + String(score).padStart(8, '0'), 240, 290);
+  if (win) {
+    ctx.fillStyle = COL.cyanSoft;
+    ctx.fillText('Dr. Voss walked out of the dark with the truth.', 240, 320);
+    ctx.fillText('Whether she still believes her Institute is another matter.', 240, 338);
+  } else {
+    ctx.fillStyle = '#ffb3c2';
+    ctx.fillText('The Communion continues below...', 240, 320);
+  }
+  ctx.fillStyle = COL.gold;
+  ctx.font = '12px Courier New, monospace';
+  ctx.fillText('Press R or refresh the page (F5) to retry', 240, 380);
+  ctx.textAlign = 'left';
+}
+function render() {
+  ctx.clearRect(0, 0, 480, 640);
+  drawBG();
+  drawBoss();
+  drawEnemies();
+  drawBullets();
+  drawParts();
+  drawPlayer();
+  drawHUD();
+  if (dialogueState.active) drawDialogue();
+  if (isPaused) {
+    ctx.fillStyle = 'rgba(2,4,12,0.5)';
+    ctx.fillRect(0, 0, 480, 640);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 22px Courier New, monospace';
+    ctx.fillStyle = COL.cyanSoft;
+    ctx.fillText('PAUSED', 240, 300);
+    ctx.font = '11px Courier New, monospace';
+    ctx.fillStyle = '#9fb2d0';
+    ctx.fillText('Press P to resume', 240, 326);
+    ctx.textAlign = 'left';
+  }
+  if (gameOver) drawEndScreen(false);
+  if (cleared) drawEndScreen(true);
+}
+
+// ============================================================
+// MAIN UPDATE (fixed tick)
+// ============================================================
+function update() {
+  if (autoHold) return;
+  if (isPaused || dialogueState.active) {
+    if (dialogueState.active) {
+      dialogueState.timer++;
+      const shootPressed = !!keys['shoot'];
+      if (dialogueState.timer > 90 || (shootPressed && !dialogueState.prevShoot && dialogueState.timer > 12)) { // Advance dialogue
+        dialogueState.lineIndex++;
+        dialogueState.timer = 0;
+        sfx('blip');
+        if (dialogueState.lineIndex >= dialogueState.lines.length) {
+          dialogueState.active = false;
+          startBossFight();
+        }
+      }
+      dialogueState.prevShoot = shootPressed;
+    }
+    return;
+  }
+  currentTick++;
+  stageTime++;
+  if ((gameOver || cleared) && keys['r']) { location.reload(); return; }
+  if (gameOver || cleared) { updateParts(); return; }
+  if (stageTime === STAGE_DIALOGUE_TICK) { startDialogue(); return; }
+  boomSfxCd--;
+  if (player.invuln > 0) player.invuln--;
+  if (player.shootCooldown > 0) player.shootCooldown--;
+  musicTick();
+  updatePlayer();
+  if (!boss.active) spawnStage(stageTime);
+  updateEnemies();
+  if (boss.active) updateBoss();
+  updateBullets();
+  updateParts();
+  updateCollisions();
+  if (!boss.active && !cleared && !gameOver) currentAttackName = waveName;
+}
+
+// --- DEBUG / AUTOMATION API (passive; does not affect determinism) ---
+window.GAME = {
+  step(n) { n = n | 0; autoHold = false; for (let i = 0; i < n; i++) update(); autoHold = true; },
+  resume() { autoHold = false; },
+  p() { return player; }, // read-only introspection for automation/testing
+  state() {
+    return {
+      tick: currentTick, stageTime: stageTime, bossPhase: bossPhase, phaseT: phaseT,
+      hp: boss.hp, maxHp: boss.maxHp, bullets: bullets.length, entities: entities.length,
+      score: score, gameOver: gameOver, cleared: cleared, attack: currentAttackName
+    };
+  }
+};
+
+// --- CORE LOOP (DO NOT MODIFY) ---
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const delta = timestamp - lastTime;
+  lastTime = timestamp;
+  accumulator += delta;
+  
+  while (accumulator >= TICK_MS) {
+    update();
+    accumulator -= TICK_MS;
+  }
+  
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
