@@ -1,0 +1,275 @@
+{
+ "passed": 37,
+ "failed": 0,
+ "results": [
+  {
+   "name": "single self-contained HTML (one script block, one canvas)",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "offline: no http(s) URLs, fetch, XHR, WebSocket, external src/href",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "Math.random completely absent",
+   "pass": true,
+   "detail": "0"
+  },
+  {
+   "name": "seed 42 + base PRNG preserved",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "base core loop preserved verbatim (fixed 60Hz accumulator)",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "base DOM/input skeleton preserved",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "header comment: seed, controls, structure, timeline map",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "no wall-clock gameplay (no Date.now / new Date / setInterval / setTimeout in script)",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "10 waves, 10 dialogue lines, 6 attacks",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "attack spell pattern is NS,S,NS,S,NS,S",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "boss attack names are unique",
+   "pass": true,
+   "detail": "Platform 5:00 | Eternity Sign 「Delayed Departure」 | Crossing Gate | Rain Sign 「Umbrella Downpour」 | Last Train Rush | Lag Sign 「The 5:00 That Never Comes」"
+  },
+  {
+   "name": "timeline: stage 7200 + boss timeouts 10800 = 18000 ticks",
+   "pass": true,
+   "detail": "sum=10800"
+  },
+  {
+   "name": "10 waves x 720 ticks = 7200",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "dialogue alternates Yuki <-> Miku 10 times",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "wave names unique",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "timeout run reaches STAGE CLEARED",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "level clock ends at exactly 18000 ticks (5:00)",
+   "pass": true,
+   "detail": "stageTime=18000 clearTicks=18000"
+  },
+  {
+   "name": "wall-clock runtime within 16000-20000 ticks (timeouts + declarations + dialogue)",
+   "pass": true,
+   "detail": "ticks=19872"
+  },
+  {
+   "name": "6 attacks declared in exact NS,S,NS,S,NS,S order with right names",
+   "pass": true,
+   "detail": "0:Platform 5:00 / 1:Eternity Sign 「Delayed Departure」 / 2:Crossing Gate / 3:Rain Sign 「Umbrella Downpour」 / 4:Last Train Rush / 5:Lag Sign 「The 5:00 That Never Comes」"
+  },
+  {
+   "name": "all 6 attacks cleared by timeout, 0 captured without shooting",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "dialogue freezes the level clock at stageTime 7200",
+   "pass": true,
+   "detail": "start=7200 end=7200 dlgWallTicks=1331"
+  },
+  {
+   "name": "all 10 dialogue lines are displayed (auto-advance) with hold time",
+   "pass": true,
+   "detail": "{\"0\":126,\"1\":134,\"2\":120,\"3\":155,\"4\":133,\"5\":142,\"6\":117,\"7\":145,\"8\":130,\"9\":130}"
+  },
+  {
+   "name": "enemies never cross a wave boundary (0 alive at all 9 stage boundaries + dialogue start)",
+   "pass": true,
+   "detail": "boundaries=9 bad=[] atDialogue=0"
+  },
+  {
+   "name": "every wave spawns >= 5 distinct enemies",
+   "pass": true,
+   "detail": "[14,8,8,8,8,7,5,17,9,11]"
+  },
+  {
+   "name": "every enemy first appears outside the screen (enters from an edge)",
+   "pass": true,
+   "detail": "[]"
+  },
+  {
+   "name": "final attack capture ends the game (STAGE CLEARED) early",
+   "pass": true,
+   "detail": "mode=clear captured=1 ticks=2115"
+  },
+  {
+   "name": "all 6 attacks are capturable with focused fire aligned to the boss (HP tuned)",
+   "pass": true,
+   "detail": "[\"1:cap:987/984\",\"2:cap:1728/1725\",\"3:cap:1137/1134\",\"4:cap:1728/1725\",\"5:cap:1281/1280\",\"6:cap:2115/2114\"]"
+  },
+  {
+   "name": "capture ticks are close to hp / focused-DPS (balance sanity)",
+   "pass": true,
+   "detail": "[987,1728,1137,1728,1281,2115]"
+  },
+  {
+   "name": "even a perfect all-capture campaign keeps level clock >= 16000 ticks",
+   "pass": true,
+   "detail": "minCampaignTicks=16176"
+  },
+  {
+   "name": "determinism: two identical scripted runs produce identical hashes",
+   "pass": true,
+   "detail": "n=39 hash=4250822654"
+  },
+  {
+   "name": "pause freezes gameplay clock and resumes cleanly",
+   "pass": true,
+   "detail": "20->20->30"
+  },
+  {
+   "name": "bomb (X) consumes a bomb, grants invulnerability, shatters bullets, damages enemies",
+   "pass": true,
+   "detail": "bombs 3->2 invuln=120 liveBullets=0"
+  },
+  {
+   "name": "three hits end the run in GAME OVER state",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "R restarts from GAME OVER (fresh run: 3 lives, stageTime 0)",
+   "pass": true,
+   "detail": "mode=stage lives=3 stageTime=0"
+  },
+  {
+   "name": "starts on title screen",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "Z on title starts the stage run",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "B on title enters boss practice at dialogue (stage skipped, clock 7200)",
+   "pass": true,
+   "detail": ""
+  }
+ ],
+ "timeoutRun": {
+  "ticks": 19872,
+  "stageTime": 18000,
+  "lineDurations": {
+   "0": 126,
+   "1": 134,
+   "2": 120,
+   "3": 155,
+   "4": 133,
+   "5": 142,
+   "6": 117,
+   "7": 145,
+   "8": 130,
+   "9": 130
+  },
+  "countsPerWave": [
+   14,
+   8,
+   8,
+   8,
+   8,
+   7,
+   5,
+   17,
+   9,
+   11
+  ]
+ },
+ "captureRows": [
+  {
+   "atk": 1,
+   "hp": 1050,
+   "captured": true,
+   "ticks": 987,
+   "expectedMin": 984,
+   "mode": "boss",
+   "bossAtk": 1
+  },
+  {
+   "atk": 2,
+   "hp": 1840,
+   "captured": true,
+   "ticks": 1728,
+   "expectedMin": 1725,
+   "mode": "boss",
+   "bossAtk": 2
+  },
+  {
+   "atk": 3,
+   "hp": 1210,
+   "captured": true,
+   "ticks": 1137,
+   "expectedMin": 1134,
+   "mode": "boss",
+   "bossAtk": 3
+  },
+  {
+   "atk": 4,
+   "hp": 1840,
+   "captured": true,
+   "ticks": 1728,
+   "expectedMin": 1725,
+   "mode": "boss",
+   "bossAtk": 4
+  },
+  {
+   "atk": 5,
+   "hp": 1365,
+   "captured": true,
+   "ticks": 1281,
+   "expectedMin": 1280,
+   "mode": "boss",
+   "bossAtk": 5
+  },
+  {
+   "atk": 6,
+   "hp": 2255,
+   "captured": true,
+   "ticks": 2115,
+   "expectedMin": 2114,
+   "mode": "clear",
+   "bossAtk": 5
+  }
+ ]
+}

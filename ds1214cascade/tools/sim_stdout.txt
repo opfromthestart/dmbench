@@ -1,0 +1,34 @@
+
+=== STAGE WAVES (bot dodge, real deaths) ===
+W1 Five O'Clock Pigeons     t=720 deaths=0 avgB=43.9 maxB=72 near=12.6 zero=78 enemies=5.73 end=stage@720 score=460
+W2 Waiting Passengers       t=720 deaths=0 avgB=54.4 maxB=137 near=17.9 zero=99 enemies=4.31 end=stage@1440 score=930
+W3 Semaphore Maintenance    t=720 deaths=0 avgB=112.9 maxB=246 near=12.1 zero=90 enemies=3.07 end=stage@2160 score=1390
+W4 Luggage Claim            t=720 deaths=0 avgB=84.4 maxB=149 near=12 zero=62 enemies=3.11 end=stage@2880 score=940
+W5 Ticket Gate Gauntlet     t=720 deaths=0 avgB=82.1 maxB=164 near=11.2 zero=63 enemies=3.37 end=stage@3600 score=1360
+W6 Clock Tower Pinwheel     t=720 deaths=0 avgB=178.3 maxB=329 near=14 zero=93 enemies=2.94 end=stage@4320 score=1680
+W7 Passing Rain Shower      t=720 deaths=0 avgB=76 maxB=127 near=12.5 zero=20 enemies=2.95 end=stage@5040 score=820
+W8 Paper Crane Wish         t=720 deaths=0 avgB=139.1 maxB=244 near=16.8 zero=14 enemies=7.01 end=stage@5760 score=540
+W9 Rush Hour Crossing       t=720 deaths=0 avgB=117.5 maxB=227 near=14.1 zero=46 enemies=3.86 end=stage@6480 score=800
+W10 Stationmaster's Aide     t=720 deaths=0 avgB=131.6 maxB=212 near=16.4 zero=100 enemies=4.6 end=dialogue@7200 score=1300
+continuity(waves): {"badNew":[],"badNewCount":0,"badGone":[],"badGoneCount":0,"badTele":[],"badTeleCount":0,"badEnemyTele":[],"badEnemyTeleCount":0,"badEnemyGone":[],"badEnemyGoneCount":0,"maxBulletStep":5.2,"maxEnemyStep":6.86}
+
+=== BOSS ATTACKS (bot dodge, real deaths) ===
+A1 NS Platform 5:00                              tick=1198/1200 deaths=0 avgB=133.8 maxB=169 near=14.2 breathMin=undefined minHp=802/1050 end=ended captured=0
+A2 S  Eternity Sign 「Delayed Departure」          tick=2098/2100 deaths=0 avgB=165.2 maxB=298 near=15.6 breathMin=16 minHp=1130/1840 end=ended captured=0
+A3 NS Crossing Gate                              tick=1378/1380 deaths=0 avgB=166.9 maxB=200 near=18.1 breathMin=undefined minHp=964/1210 end=ended captured=0
+A4 S  Rain Sign 「Umbrella Downpour」              tick=2098/2100 deaths=0 avgB=183.3 maxB=277 near=19.3 breathMin=49 minHp=1571/1840 end=ended captured=0
+A5 NS Last Train Rush                            tick=1558/1560 deaths=0 avgB=148.8 maxB=181 near=16.5 breathMin=undefined minHp=1075/1365 end=ended captured=0
+A6 S  Lag Sign 「The 5:00 That Never Comes」       tick=2458/2460 deaths=0 avgB=196.3 maxB=314 near=19.9 breathMin=51 minHp=1639/2255 end=clear captured=0
+continuity(boss): {"badNew":[],"badNewCount":0,"badGone":[],"badGoneCount":0,"badTele":[],"badTeleCount":0,"badEnemyTele":[],"badEnemyTeleCount":0,"badEnemyGone":[],"badEnemyGoneCount":0,"maxBulletStep":5.2,"maxEnemyStep":0}
+
+=== FULL RUN (bot, real deaths, all sections) ===
+run1: final=clear wallTicks=19060 stageTime=18000 clearTicks=18000 deaths=0 score=37252 graze=238 captured=0/6 lives=3 bombsLeft=3 hash=179853220
+  deathsAt: []
+  timeline: [["mode","stage",0,1],["mode","dialogue",7200,7201],["mode","boss",7200,7721],["attack",0,7200,7721],["attack",1,8400,8991],["attack",2,10500,11201],["attack",3,11880,12651],["attack",4,13980,14861],["attack",5,15540,16491]]
+run2: final=clear wallTicks=19060 stageTime=18000 clearTicks=18000 deaths=0 score=37252 graze=238 captured=0/6 lives=3 bombsLeft=3 hash=179853220
+  deathsAt: []
+  timeline: [["mode","stage",0,1],["mode","dialogue",7200,7201],["mode","boss",7200,7721],["attack",0,7200,7721],["attack",1,8400,8991],["attack",2,10500,11201],["attack",3,11880,12651],["attack",4,13980,14861],["attack",5,15540,16491]]
+determinism: {"run1":179853220,"run2":179853220,"equal":true,"sameState":true}
+continuity(full): {"badNewCount":0,"badGoneCount":0,"badTeleCount":0,"badEnemyTeleCount":0,"badEnemyGoneCount":0,"samples":{"badNew":[],"badGone":[],"badTele":[],"badEnemyGone":[]},"maxBulletStep":5.2,"maxEnemyStep":6.86}
+
+report written to tools/report.json
