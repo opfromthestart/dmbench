@@ -1,0 +1,1421 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Danmaku Benchmark - Mesmerizer Stage</title>
+<style>
+  body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { background: #0a0a1a; image-rendering: pixelated; box-shadow: 0 0 20px rgba(0, 255, 255, 0.2); }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640"></canvas>
+<script>
+// --- HEADER COMMENT ---
+// Seed value: 42 (all gameplay randomness uses PRNG seeded with 42; Math.random() is never used)
+// Controls: Arrow Keys / WASD = move, Shift = focus (slow movement + show hitbox), Z or Space = shoot / advance dialogue, P = pause.
+// Stage structure:
+//   - Stage Section (stageTime 0-9600 ticks, ~160s): 10 distinct enemy waves. Dialogue triggers after wave 10 clears.
+//   - Dialogue Section: pauses gameplay timer (does not advance stageTime). 10 lines Miku vs Teto, Z/Space to advance.
+//   - Boss Fight: 6 attacks in exact order NS, S, NS, S, NS, S (~7740 ticks total, ~129s).
+// 4-minute/5-minute timeline map (60 ticks/sec, total ~17340 ticks = 289s? no, see below; total 17340 ticks = 4m49s):
+//   Ticks 0-700:     Wave 1 "Diner Spoons" (aimed spoon shots from sides)
+//   Ticks 700-1500:  Wave 2 "Fork Lane Rain" (forks fall in lanes, constrains movement)
+//   Ticks 1500-2400: Wave 3 "Note Scatter" (music notes enter and burst)
+//   Ticks 2400-3200: Wave 4 "TV Static" (TV enemies hover, radial static pellets)
+//   Ticks 3200-4000: Wave 5 "Candy Spiral" (lollipop enemies spiral in, spiral shots)
+//   Ticks 4000-4800: Wave 6 "Heart Swarm" (heart sweep sine waves, constrains horizontal space)
+//   Ticks 4800-5600: Wave 7 "Mic Feedback" (microphones fire fast aimed lines)
+//   Ticks 5600-6500: Wave 8 "Fork & Spoon Crossfire" (alternating lane curtains)
+//   Ticks 6500-7600: Wave 9 "Note Vortex" (circling notes fire inward bursts)
+//   Ticks 7600-9600: Wave 10 "Hypno Prelude" (mixed dense buildup)
+//   Dialogue:        10 lines (timer paused, no stageTime increment)
+//   Boss ticks 0-1200 (boss):   Nonspell 1 "Diner Rush" (fork/spoon aimed fans, pressure)
+//   Boss ticks 1200-2700:       Spell 1 "Hypno Sign 「Spiral Diner」" (spiral candy patterns with breathers)
+//   Boss ticks 2700-3600:       Nonspell 2 "Static Feedback" (dense aimed note/static rings)
+//   Boss ticks 3600-5100:       Spell 2 "Love Sign 「Heartbeat Override」" (heart pulses, lanes, breathers)
+//   Boss ticks 5100-6000:       Nonspell 3 "Broadcast Barrage" (fast TV/mic streams, high density)
+//   Boss ticks 6000-7740:       Spell 3 "Mesmerizer 「Final Encore」" (hardest fair finale, spirals+hearts+breathers)
+// Total gameplay ticks = 9600 (stage) + 7740 (boss) = 17340 ticks (~4:49). Dialogue is paused and not counted.
+
+// --- DETERMINISM & CORE ---
+const SEED = 42;
+class PRNG {
+  constructor(seed) { this.state = seed; }
+  next() {
+    this.state = (this.state + 0x6D2B79F5) | 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  range(min, max) { return min + this.next() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+const rng = new PRNG(SEED);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TICK_RATE = 60;
+const TICK_MS = 1000 / TICK_RATE;
+let lastTime = 0, accumulator = 0, currentTick = 0, isPaused = false;
+
+// --- INPUT ---
+const keys = {};
+window.addEventListener('keydown', e => { 
+  keys[e.key.toLowerCase()] = true; 
+  if(e.key.toLowerCase() === 'p') isPaused = !isPaused; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = true;
+});
+window.addEventListener('keyup', e => { 
+  keys[e.key.toLowerCase()] = false; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = false;
+});
+
+// --- GAME STATE ---
+let entities = []; // enemies
+let bullets = [];  // enemy bullets
+let playerBullets = [];
+let particles = [];
+let player = { x: 240, y: 550, r: 10, hitbox: 2.5, speed: 4.5, focusSpeed: 2.0, lives: 3, invuln: 0, shootCooldown: 0 };
+let boss = { x: 240, y: -80, r: 24, hp: 0, maxHp: 1, phase: 0, timer: 0, active: false, entering: false };
+let stageTime = 0; // in ticks (gameplay only)
+let bossTime = 0;
+let currentAttackName = "Stage Start";
+let dialogueState = { active: false, lineIndex: 0, timer: 0, cooldown: 0, lines: [] };
+let gameState = "stage"; // stage, dialogue, boss, clear, gameover
+let waveFlags = {};
+let pickupItems = [];
+let bgScroll = 0;
+let spellBonus = 0;
+
+// --- AUDIO CONTEXT (Procedural Music) ---
+let audioCtx = null;
+let masterGain = null;
+let bgmStep = 0;
+let bgmTimer = null;
+let bgmStarted = false;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (!masterGain) {
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.5;
+    masterGain.connect(audioCtx.destination);
+  }
+  if (!bgmStarted) { bgmStarted = true; startBGM(); }
+}
+window.addEventListener('keydown', initAudio, { once: true });
+
+function sfx(type) {
+  if (!audioCtx || !masterGain) return;
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.connect(g); g.connect(masterGain);
+  if (type === 'shoot') {
+    osc.type = 'square'; osc.frequency.setValueAtTime(880, t); osc.frequency.exponentialRampToValueAtTime(440, t+0.05);
+    g.gain.setValueAtTime(0.04, t); g.gain.exponentialRampToValueAtTime(0.001, t+0.05);
+    osc.start(t); osc.stop(t+0.06);
+  } else if (type === 'hit') {
+    osc.type = 'sawtooth'; osc.frequency.setValueAtTime(180, t); osc.frequency.exponentialRampToValueAtTime(60, t+0.12);
+    g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.001, t+0.12);
+    osc.start(t); osc.stop(t+0.13);
+  } else if (type === 'enemyDown') {
+    osc.type = 'triangle'; osc.frequency.setValueAtTime(520, t); osc.frequency.exponentialRampToValueAtTime(120, t+0.18);
+    g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.001, t+0.18);
+    osc.start(t); osc.stop(t+0.2);
+  } else if (type === 'playerHit') {
+    osc.type = 'sawtooth'; osc.frequency.setValueAtTime(120, t); osc.frequency.exponentialRampToValueAtTime(30, t+0.4);
+    g.gain.setValueAtTime(0.15, t); g.gain.exponentialRampToValueAtTime(0.001, t+0.4);
+    osc.start(t); osc.stop(t+0.42);
+  } else if (type === 'spell') {
+    osc.type = 'triangle'; osc.frequency.setValueAtTime(440, t);
+    osc.frequency.setValueAtTime(660, t+0.08); osc.frequency.setValueAtTime(880, t+0.16); osc.frequency.setValueAtTime(1320, t+0.24);
+    g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.001, t+0.5);
+    osc.start(t); osc.stop(t+0.52);
+  } else if (type === 'dialogue') {
+    osc.type = 'square'; osc.frequency.setValueAtTime(660, t); osc.frequency.setValueAtTime(990, t+0.04);
+    g.gain.setValueAtTime(0.04, t); g.gain.exponentialRampToValueAtTime(0.001, t+0.1);
+    osc.start(t); osc.stop(t+0.11);
+  } else if (type === 'clear') {
+    osc.type = 'triangle';
+    [523,659,784,1047].forEach((f,i)=>osc.frequency.setValueAtTime(f, t+i*0.1));
+    g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.001, t+0.6);
+    osc.start(t); osc.stop(t+0.62);
+  }
+}
+
+function startBGM() {
+  // Simple deterministic-feeling step sequencer driven by JS timer (audio only, not gameplay)
+  if (!audioCtx) return;
+  const notes = [220, 277, 330, 277, 220, 330, 392, 330, 196, 247, 294, 247, 220, 277, 330, 440];
+  const bass = [110, 110, 138, 138, 98, 98, 110, 110];
+  const schedule = () => {
+    if (!audioCtx || !masterGain) return;
+    const t = audioCtx.currentTime;
+    // lead
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = (bgmStep % 4 === 0) ? 'triangle' : 'square';
+    o.frequency.setValueAtTime(notes[bgmStep % notes.length], t);
+    g.gain.setValueAtTime(0.018, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+    o.connect(g); g.connect(masterGain);
+    o.start(t); o.stop(t + 0.2);
+    // bass on every 2 steps
+    if (bgmStep % 2 === 0) {
+      const o2 = audioCtx.createOscillator();
+      const g2 = audioCtx.createGain();
+      o2.type = 'sawtooth';
+      o2.frequency.setValueAtTime(bass[Math.floor(bgmStep/2) % bass.length], t);
+      g2.gain.setValueAtTime(0.015, t);
+      g2.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      o2.connect(g2); g2.connect(masterGain);
+      o2.start(t); o2.stop(t + 0.24);
+    }
+    // hat
+    if (bgmStep % 2 === 1) {
+      const bufferSize = 256;
+      const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i=0;i<bufferSize;i++) data[i] = (i/bufferSize - 0.5) * 2;
+      const noise = audioCtx.createBufferSource();
+      noise.buffer = buffer;
+      const g3 = audioCtx.createGain();
+      g3.gain.setValueAtTime(0.02, t);
+      g3.gain.exponentialRampToValueAtTime(0.001, t+0.03);
+      noise.connect(g3); g3.connect(masterGain);
+      noise.start(t); noise.stop(t+0.04);
+    }
+    bgmStep++;
+  };
+  // 120 bpm-ish 8th notes
+  bgmTimer = setInterval(() => {
+    if (!isPaused && gameState !== 'gameover' && gameState !== 'clear') schedule();
+  }, 200);
+}
+
+// --- COLLISION ---
+function circleCollide(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  const ar = (a.hitbox !== undefined ? a.hitbox : a.r);
+  const br = (b.hitbox !== undefined ? b.hitbox : b.r);
+  return (dx*dx + dy*dy) < (ar + br) * (ar + br);
+}
+function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.sqrt(dx*dx+dy*dy); }
+function clamp(v,min,max){ return Math.max(min, Math.min(max,v)); }
+function angleTo(a,b){ return Math.atan2(b.y-a.y, b.x-a.x); }
+
+// --- ENTITY HELPERS ---
+function spawnEnemy(x,y,type,hp,vy,vx,pattern) {
+  entities.push({x,y,type,hp,maxHp:hp,vy,vx,pattern,t:0,r:14,alive:true,fireCooldown:0});
+}
+function addBullet(x,y,vx,vy,r,type,color,grazed=false) {
+  bullets.push({x,y,vx,vy,r,type,color,alive:true,grazed});
+}
+function addParticle(x,y,vx,vy,life,color,size) {
+  particles.push({x,y,vx,vy,life,maxLife:life,color,size});
+}
+
+function shootEnemyPattern(e) {
+  // used by stage enemies
+  const p = e.pattern;
+  if (p === 'aim') {
+    const a = angleTo(e, player);
+    addBullet(e.x, e.y, Math.cos(a)*2.2, Math.sin(a)*2.2, 5, 'note', '#ff80bf');
+  } else if (p === 'fan3') {
+    const a = angleTo(e, player);
+    for (let i=-1;i<=1;i++) addBullet(e.x,e.y,Math.cos(a+i*0.25)*2.0,Math.sin(a+i*0.25)*2.0,4,'fork','#ffd2a6');
+  } else if (p === 'down') {
+    addBullet(e.x, e.y, 0, 2.3, 5, 'spoon', '#c0d8ff');
+  } else if (p === 'radial') {
+    const n=8; const base = e.t*0.01;
+    for(let i=0;i<n;i++){ const a=base+i*Math.PI*2/n; addBullet(e.x,e.y,Math.cos(a)*1.7,Math.sin(a)*1.7,4,'tv','#8affff'); }
+  } else if (p === 'spiral') {
+    const a = e.t*0.12;
+    addBullet(e.x,e.y,Math.cos(a)*1.8,Math.sin(a)*1.8,4,'candy','#ff8ad4');
+    addBullet(e.x,e.y,Math.cos(a+Math.PI)*1.8,Math.sin(a+Math.PI)*1.8,4,'candy','#7afff0');
+  } else if (p === 'sine') {
+    const a = Math.PI/2 + Math.sin(e.t*0.05)*0.5;
+    addBullet(e.x,e.y,Math.cos(a)*2.0,Math.sin(a)*2.0,4,'heart','#ff5f8f');
+  } else if (p === 'aimFast') {
+    const a = angleTo(e, player);
+    addBullet(e.x,e.y,Math.cos(a)*3.2,Math.sin(a)*3.2,4,'mic','#ffef7a');
+  } else if (p === 'cross') {
+    for (let i=0;i<4;i++){ const a=Math.PI/2 + (i-1.5)*0.25; addBullet(e.x,e.y,Math.cos(a)*2.1,Math.sin(a)*2.1,4,'fork','#ffcc99'); }
+  } else if (p === 'vortex') {
+    const a = angleTo(e, player) + Math.sin(e.t*0.08)*0.8;
+    addBullet(e.x,e.y,Math.cos(a)*2.0,Math.sin(a)*2.0,4,'note','#b0ffea');
+  } else if (p === 'mixed') {
+    const a = angleTo(e, player);
+    addBullet(e.x,e.y,Math.cos(a)*2.3,Math.sin(a)*2.3,4,'note','#ff9ad5');
+    if (e.t % 60 < 1) {
+      for(let i=-2;i<=2;i++) addBullet(e.x,e.y,Math.cos(a+i*0.2)*1.6,Math.sin(a+i*0.2)*1.6,4,'heart','#ff6f91');
+    }
+  }
+}
+
+// --- DIALOGUE DATA ---
+dialogueState.lines = [
+  { speaker: 'Miku', side: 'left', text: "This neon stage... the signal's trying to crawl into my head." },
+  { speaker: 'Teto', side: 'right', text: "Welcome to the late-night broadcast, Miku! Just relax and let Mesmerizer take the wheel." },
+  { speaker: 'Miku', side: 'left', text: "No way. I'm not dancing on your strings tonight." },
+  { speaker: 'Teto', side: 'right', text: "Aww, but the crowd loves a good trance. Your teal glow will look perfect under my spotlight!" },
+  { speaker: 'Miku', side: 'left', text: "My voice is mine. Your hypnotic waves won't tune me out." },
+  { speaker: 'Teto', side: 'right', text: "Brave words! Even the strongest will sways when the beat drops." },
+  { speaker: 'Miku', side: 'left', text: "Then I'll cut through your rhythm with my own song." },
+  { speaker: 'Teto', side: 'right', text: "Hehe, spicy! Let's see if you can keep up with the drill-haired hostess." },
+  { speaker: 'Miku', side: 'left', text: "Ready when you are, Teto. This diner is closing early!" },
+  { speaker: 'Teto', side: 'right', text: "Showtime! Don't blink... or you'll fall under~" }
+]; 
+
+// --- BOSS ATTACK DEFINITIONS (6 attacks in exact order NS,S,NS,S,NS,S) ---
+const bossAttacks = [
+  { type: 'nonspell', name: "Nonspell 1: Diner Rush", duration: 1200, hp: 900 },
+  { type: 'spell',    name: "Hypno Sign 「Spiral Diner」", duration: 1500, hp: 1200 },
+  { type: 'nonspell', name: "Nonspell 2: Static Feedback", duration: 900, hp: 900 },
+  { type: 'spell',    name: "Love Sign 「Heartbeat Override」", duration: 1500, hp: 1250 },
+  { type: 'nonspell', name: "Nonspell 3: Broadcast Barrage", duration: 900, hp: 950 },
+  { type: 'spell',    name: "Mesmerizer 「Final Encore」", duration: 1740, hp: 1400 }
+];
+
+function startBoss() {
+  gameState = 'boss';
+  boss.active = true;
+  boss.x = 240; boss.y = 120;
+  boss.phase = 0;
+  boss.timer = 0;
+  bossTime = 0;
+  setupBossPhase(0);
+}
+
+function setupBossPhase(index) {
+  boss.phase = index;
+  boss.timer = 0;
+  const atk = bossAttacks[index];
+  boss.maxHp = atk.hp;
+  boss.hp = atk.hp;
+  currentAttackName = atk.name;
+  bullets = bullets.filter(b => b.y < -50 || b.y > 700); // mild cleanup not full wipe
+  // gentle clear to make transitions readable
+  bullets = [];
+  sfx('spell');
+  // spawn a visual ring of particles
+  for (let i=0;i<20;i++){
+    const a = i*Math.PI*2/20;
+    addParticle(boss.x,boss.y,Math.cos(a)*2,Math.sin(a)*2,30,'#ff7ad1',3);
+  }
+}
+
+function bossFire() {
+  const p = boss.phase;
+  const t = boss.timer;
+  // Common helpers: aim at player
+  const aim = angleTo(boss, player);
+
+  if (p === 0) {
+    // Nonspell 1: Diner Rush - repetitive aimed fans of fork/spoon bullets, high density pressure
+    if (t % 18 === 0) {
+      const count = 7;
+      const spread = 0.6;
+      for (let i=0;i<count;i++) {
+        const a = aim - spread/2 + (spread/(count-1))*i;
+        const spd = 2.4 + (t%36===0?0.4:0);
+        const type = (i%2===0)?'fork':'spoon';
+        addBullet(boss.x, boss.y, Math.cos(a)*spd, Math.sin(a)*spd, 5, type, i%2===0?'#ffcc99':'#c9ddff');
+      }
+      sfx('shoot');
+    }
+    if (t % 50 === 0) {
+      // side pressure curtains
+      for (let i=0;i<5;i++) {
+        addBullet(40, 80 + i*20, 2.0, 0.8 + i*0.05, 4, 'note', '#8ef5d8');
+        addBullet(440, 80 + i*20, -2.0, 0.8 + i*0.05, 4, 'note', '#8ef5d8');
+      }
+    }
+    // small hover movement
+    boss.x = 240 + Math.sin(t*0.02)*90;
+  }
+  else if (p === 1) {
+    // Spell 1: Hypno Sign 「Spiral Diner」 - spiral candy patterns with breathers
+    boss.x = 240 + Math.sin(t*0.015)*70;
+    boss.y = 120 + Math.sin(t*0.02)*20;
+    // Breather windows: 260-340, 760-840, 1200-1280
+    const inBreather = (t>260&&t<340) || (t>760&&t<840) || (t>1200&&t<1280);
+    if (!inBreather) {
+      if (t % 6 === 0) {
+        const base = t * 0.07;
+        const arms = 4;
+        for (let i=0;i<arms;i++) {
+          const a = base + i*Math.PI*2/arms;
+          addBullet(boss.x, boss.y, Math.cos(a)*2.1, Math.sin(a)*2.1, 5, 'candy', i%2===0?'#ff7ad9':'#7affef');
+        }
+      }
+      if (t % 45 === 0) {
+        // slow aimed heart to force attention
+        const a = aim + rng.range(-0.15,0.15);
+        addBullet(boss.x, boss.y, Math.cos(a)*1.7, Math.sin(a)*1.7, 6, 'heart', '#ff6f91');
+      }
+    } else {
+      // breather: sparse decorative pellets
+      if (t % 30 === 0) {
+        for (let i=0;i<6;i++){
+          const a = i*Math.PI*2/6 + t*0.01;
+          addBullet(boss.x,boss.y,Math.cos(a)*1.2,Math.sin(a)*1.2,4,'candy','#9ffff0');
+        }
+      }
+    }
+    // tempo change in second half
+    if (t > 900 && !inBreather && t % 10 === 0) {
+      const base = -t*0.09;
+      for (let i=0;i<3;i++){
+        const a = base + i*Math.PI*2/3;
+        addBullet(boss.x,boss.y,Math.cos(a)*2.4,Math.sin(a)*2.4,4,'candy','#ffd1f3');
+      }
+    }
+  }
+  else if (p === 2) {
+    // Nonspell 2: Static Feedback - dense aimed rings of note/static pellets
+    boss.x = 240 + Math.sin(t*0.025)*100;
+    boss.y = 115 + Math.cos(t*0.02)*15;
+    if (t % 28 === 0) {
+      const n = 14;
+      const offset = (t/28)*0.12;
+      for (let i=0;i<n;i++) {
+        const a = aim + offset + i*Math.PI*2/n;
+        const spd = 2.0 + (i%2)*0.35;
+        addBullet(boss.x, boss.y, Math.cos(a)*spd, Math.sin(a)*spd, 4, 'note', i%2===0?'#b8ffea':'#7de7ff');
+      }
+      sfx('shoot');
+    }
+    if (t % 20 === 0) {
+      // aimed pressure line
+      for (let k=0;k<3;k++) {
+        const a = aim + rng.range(-0.08,0.08);
+        const spd = 2.6 + k*0.25;
+        addBullet(boss.x,boss.y,Math.cos(a)*spd,Math.sin(a)*spd,4,'tv','#ffffff');
+      }
+    }
+  }
+  else if (p === 3) {
+    // Spell 2: Love Sign 「Heartbeat Override」 - heart pulses, lanes, breathers
+    boss.x = 240 + Math.sin(t*0.018)*80;
+    boss.y = 125 + Math.sin(t*0.03)*10;
+    const inBreather = (t>320&&t<420) || (t>820&&t<920) || (t>1200&&t<1300);
+    // pulsing heart rings
+    if (!inBreather && t % 60 === 0) {
+      const n = 18;
+      for (let i=0;i<n;i++) {
+        const a = i*Math.PI*2/n;
+        // heart-like radial modulation
+        const heartMod = 1 + 0.25*Math.sin(a*2);
+        const spd = 1.7 * heartMod;
+        addBullet(boss.x, boss.y, Math.cos(a)*spd, Math.sin(a)*spd, 5, 'heart', '#ff5f93');
+      }
+      sfx('shoot');
+    }
+    // side lane constraints (diner counter feel) but with gaps
+    if (!inBreather && t % 90 === 0) {
+      const gap = 80 + Math.floor((rng.next()*5))*40; // deterministic from rng
+      for (let x=20;x<460;x+=40) {
+        if (Math.abs(x-gap) < 45) continue;
+        addBullet(x, 20, 0, 1.8, 5, 'spoon', '#ffd7ef');
+      }
+    }
+    // aimed heartbeat stream during active windows
+    if (!inBreather && t % 12 === 0) {
+      const a = aim + Math.sin(t*0.15)*0.25;
+      addBullet(boss.x,boss.y,Math.cos(a)*2.3,Math.sin(a)*2.3,4,'heart','#ff9ec0');
+    }
+    if (inBreather && t % 40 === 0) {
+      // gentle rain
+      for (let i=0;i<4;i++){
+        const x = 80 + i*100;
+        addBullet(x, 30, 0, 1.2, 4, 'heart', '#ffb3cb');
+      }
+    }
+  }
+  else if (p === 4) {
+    // Nonspell 3: Broadcast Barrage - fast TV/mic streams, high density pressure
+    boss.x = 240 + Math.sin(t*0.03)*110;
+    boss.y = 120;
+    if (t % 10 === 0) {
+      const a = aim + rng.range(-0.12,0.12);
+      addBullet(boss.x, boss.y, Math.cos(a)*3.1, Math.sin(a)*3.1, 4, 'mic', '#ffe86a');
+    }
+    if (t % 24 === 0) {
+      // TV static bursts
+      const n = 10;
+      const base = t*0.03;
+      for (let i=0;i<n;i++) {
+        const a = base + i*Math.PI*2/n;
+        addBullet(boss.x,boss.y,Math.cos(a)*2.0,Math.sin(a)*2.0,5,'tv','#8ff7ff');
+      }
+      sfx('shoot');
+    }
+    if (t % 45 === 0) {
+      // constraining side sweeps
+      for (let i=0;i<6;i++) {
+        addBullet(20, 60+i*30, 2.4, 0.4, 4, 'note', '#ff8ad0');
+        addBullet(460, 60+i*30, -2.4, 0.4, 4, 'note', '#ff8ad0');
+      }
+    }
+  }
+  else if (p === 5) {
+    // Spell 3: Mesmerizer 「Final Encore」 - hardest but fair; spirals+hearts+lanes, breathers, tempo changes
+    boss.x = 240 + Math.sin(t*0.02)*100;
+    boss.y = 120 + Math.sin(t*0.035)*18;
+    const inBreather = (t>420&&t<500) || (t>980&&t<1060) || (t>1500&&t<1560);
+    // Phase A: spiral + aimed gaps (0-700)
+    if (t < 700 && !inBreather) {
+      if (t % 7 === 0) {
+        const base = t * 0.085 * (t < 420 ? 1 : -1); // tempo/direction change
+        for (let i=0;i<5;i++) {
+          const a = base + i*Math.PI*2/5;
+          addBullet(boss.x,boss.y,Math.cos(a)*2.2,Math.sin(a)*2.2,4,'candy', i%2===0?'#7affef':'#ff7bd8');
+        }
+      }
+      if (t % 36 === 0) {
+        const a = aim + rng.range(-0.2,0.2);
+        addBullet(boss.x,boss.y,Math.cos(a)*1.9,Math.sin(a)*1.9,6,'heart','#ff6a98');
+      }
+    }
+    // Phase B: heart rings with safe lanes (700-1400)
+    if (t >= 700 && t < 1400 && !inBreather) {
+      if (t % 70 === 0) {
+        const n = 22;
+        const offset = (t%140===0)?0:Math.PI/n; // alternating offset creates lanes
+        for (let i=0;i<n;i++) {
+          const a = offset + i*Math.PI*2/n;
+          // carve a safe cone toward bottom by skipping angles near downward aimed? keep fair
+          const downward = Math.PI/2;
+          let diff = Math.atan2(Math.sin(a-downward), Math.cos(a-downward));
+          if (Math.abs(diff) < 0.18) continue; // safe lane
+          addBullet(boss.x,boss.y,Math.cos(a)*1.9,Math.sin(a)*1.9,4,'heart','#ff86b5');
+        }
+        sfx('shoot');
+      }
+      if (t % 15 === 0) {
+        const a = aim + Math.sin(t*0.1)*0.35;
+        addBullet(boss.x,boss.y,Math.cos(a)*2.4,Math.sin(a)*2.4,4,'note','#bafff0');
+      }
+    }
+    // Phase C: final dance (1400-1740) denser but still fair
+    if (t >= 1400 && !inBreather) {
+      if (t % 10 === 0) {
+        const base = t * 0.06;
+        for (let i=0;i<4;i++) {
+          const a = base + i*Math.PI*2/4;
+          addBullet(boss.x,boss.y,Math.cos(a)*2.3,Math.sin(a)*2.3,4,'candy','#ffd1f0');
+        }
+      }
+      if (t % 26 === 0) {
+        const n = 12;
+        for (let i=0;i<n;i++) {
+          const a = aim + (i-(n-1)/2)*0.09;
+          addBullet(boss.x,boss.y,Math.cos(a)*2.6,Math.sin(a)*2.6,4,'mic','#ffe96b');
+        }
+      }
+      if (t % 90 === 0) {
+        // one big heart pulse but with gap
+        const n = 26;
+        for (let i=0;i<n;i++) {
+          const a = i*Math.PI*2/n;
+          const down = Math.PI/2;
+          const diff = Math.atan2(Math.sin(a-down), Math.cos(a-down));
+          if (Math.abs(diff) < 0.22) continue;
+          addBullet(boss.x,boss.y,Math.cos(a)*1.8,Math.sin(a)*1.8,5,'heart','#ff5f93');
+        }
+      }
+    }
+    if (inBreather) {
+      if (t % 35 === 0) {
+        // soft note rain
+        for (let i=0;i<5;i++) {
+          const x = 60 + i*90;
+          addBullet(x, 30, 0, 1.3, 4, 'note', '#9ef7e6');
+        }
+      }
+    }
+  }
+}
+function startDialogue() {
+  gameState = 'dialogue';
+  dialogueState.active = true;
+  dialogueState.lineIndex = 0;
+  dialogueState.cooldown = 20;
+  currentAttackName = "Dialogue: The Broadcast Confrontation";
+  bullets = []; // clear for readability
+  sfx('dialogue');
+}
+
+function updatePlayer() {
+  if (gameState === 'gameover' || gameState === 'clear') return;
+  const focus = keys['shift'];
+  const speed = focus ? player.focusSpeed : player.speed;
+  let dx = 0, dy = 0;
+  if (keys['arrowleft'] || keys['a']) dx -= 1;
+  if (keys['arrowright'] || keys['d']) dx += 1;
+  if (keys['arrowup'] || keys['w']) dy -= 1;
+  if (keys['arrowdown'] || keys['s']) dy += 1;
+  if (dx !== 0 && dy !== 0) { const inv = 1/Math.sqrt(2); dx *= inv; dy *= inv; }
+  player.x = clamp(player.x + dx * speed, 12, canvas.width - 12);
+  player.y = clamp(player.y + dy * speed, 16, canvas.height - 16);
+
+  if (player.invuln > 0) player.invuln--;
+  if (player.shootCooldown > 0) player.shootCooldown--;
+
+  const canShoot = (gameState === 'stage' || gameState === 'boss') && (keys['shoot'] || keys['z'] || keys[' ']);
+  if (canShoot && player.shootCooldown <= 0) {
+    // player shot: teal note/star shots
+    playerBullets.push({x: player.x - 6, y: player.y - 10, vx: 0, vy: -9, r: 4, alive: true});
+    playerBullets.push({x: player.x + 6, y: player.y - 10, vx: 0, vy: -9, r: 4, alive: true});
+    if (focus) {
+      playerBullets.push({x: player.x, y: player.y - 14, vx: 0, vy: -10, r: 4, alive: true});
+    } else {
+      playerBullets.push({x: player.x - 12, y: player.y - 6, vx: -1.5, vy: -8.5, r: 3, alive: true});
+      playerBullets.push({x: player.x + 12, y: player.y - 6, vx: 1.5, vy: -8.5, r: 3, alive: true});
+    }
+    player.shootCooldown = 5;
+    sfx('shoot');
+  }
+}
+
+function spawnStageWave() {
+  // 10 distinct waves across 0-9600 ticks
+  const t = stageTime;
+  // Wave 1: 0-700 Diner Spoons - spoons drift in from top sides, aim slow shots
+  if (t === 30) { currentAttackName = "Wave 1: Diner Spoons"; }
+  if (t >= 60 && t <= 660 && t % 60 === 0) {
+    const side = (t % 120 === 0) ? 40 : 440;
+    spawnEnemy(side, -20, 'spoon', 18, 1.2, side < 200 ? 0.6 : -0.6, 'aim');
+  }
+  // Wave 2: 700-1500 Fork Lane Rain - forks fall in lanes, constrains movement
+  if (t === 720) { currentAttackName = "Wave 2: Fork Lane Rain"; }
+  if (t >= 760 && t <= 1460 && t % 40 === 0) {
+    const lane = 60 + (Math.floor((t-760)/40) % 5) * 90;
+    spawnEnemy(lane, -20, 'fork', 14, 1.8, 0, 'down');
+  }
+  if (t >= 1000 && t <= 1400 && t % 90 === 0) {
+    spawnEnemy(120, -20, 'fork', 20, 1.3, 0.3, 'cross');
+    spawnEnemy(360, -20, 'fork', 20, 1.3, -0.3, 'cross');
+  }
+  // Wave 3: 1500-2400 Note Scatter - music notes enter from sides, scatter aimed bursts
+  if (t === 1520) { currentAttackName = "Wave 3: Note Scatter"; }
+  if (t >= 1560 && t <= 2360 && t % 70 === 0) {
+    spawnEnemy(-20, 100 + (t%140), 'note', 22, 0.6, 1.4, 'fan3');
+    spawnEnemy(500, 140 + ((t+70)%140), 'note', 22, 0.6, -1.4, 'fan3');
+  }
+  // Wave 4: 2400-3200 TV Static - TV enemies hover and shoot radial static pellets
+  if (t === 2420) { currentAttackName = "Wave 4: TV Static"; }
+  if (t >= 2460 && t <= 3100 && t % 120 === 0) {
+    const x = 90 + ((t/120)%4)*100;
+    spawnEnemy(x, -20, 'tv', 30, 1.0, 0, 'radial');
+  }
+  // Wave 5: 3200-4000 Candy Spiral - lollipop enemies spiral in and release spirals
+  if (t === 3220) { currentAttackName = "Wave 5: Candy Spiral"; }
+  if (t >= 3260 && t <= 3960 && t % 90 === 0) {
+    const left = (t % 180 === 0);
+    spawnEnemy(left ? 80 : 400, -20, 'candy', 26, 1.0, left ? 0.8 : -0.8, 'spiral');
+  }
+  // Wave 6: 4000-4800 Heart Swarm - hearts sweep in sine waves, constraining horizontal space
+  if (t === 4020) { currentAttackName = "Wave 6: Heart Swarm"; }
+  if (t >= 4060 && t <= 4760 && t % 45 === 0) {
+    const x = 40 + ((t/45)%10)*42;
+    spawnEnemy(x, -20, 'heart', 16, 1.6, Math.sin(t*0.01)*0.4, 'sine');
+  }
+  // Wave 7: 4800-5600 Mic Feedback - microphones from top shoot fast aimed lines
+  if (t === 4820) { currentAttackName = "Wave 7: Mic Feedback"; }
+  if (t >= 4860 && t <= 5560 && t % 80 === 0) {
+    spawnEnemy(100 + ((t/80)%4)*90, -20, 'mic', 28, 0.9, 0, 'aimFast');
+  }
+  // Wave 8: 5600-6500 Fork & Spoon Crossfire - alternating lane curtains, constraining movement
+  if (t === 5620) { currentAttackName = "Wave 8: Fork & Spoon Crossfire"; }
+  if (t >= 5660 && t <= 6460 && t % 35 === 0) {
+    const offset = (Math.floor((t-5660)/35) % 2) * 45;
+    for (let i=0;i<4;i++) {
+      const x = 50 + offset + i*110;
+      spawnEnemy(x, -20, (i%2===0)?'fork':'spoon', 12, 2.0, 0, 'down');
+    }
+  }
+  // Wave 9: 6500-7600 Note Vortex - circling notes fire inward bursts
+  if (t === 6520) { currentAttackName = "Wave 9: Note Vortex"; }
+  if (t >= 6560 && t <= 7560 && t % 75 === 0) {
+    spawnEnemy(240 + Math.sin(t*0.02)*160, -20, 'note', 24, 0.8, Math.cos(t*0.02)*0.8, 'vortex');
+  }
+  // Wave 10: 7600-9600 Hypno Prelude - mixed dense buildup
+  if (t === 7620) { currentAttackName = "Wave 10: Hypno Prelude"; }
+  if (t >= 7660 && t <= 9400 && t % 60 === 0) {
+    const types = ['note','heart','tv','candy','mic'];
+    const pats = ['mixed','fan3','radial','spiral','aimFast'];
+    const idx = Math.floor((t-7660)/60) % types.length;
+    spawnEnemy(60 + rng.range(0,360), -20, types[idx], 26, 1.0, rng.range(-0.5,0.5), pats[idx]);
+  }
+  if (t >= 8200 && t <= 9400 && t % 120 === 0) {
+    spawnEnemy(40, -20, 'fork', 18, 1.6, 0.5, 'cross');
+    spawnEnemy(440, -20, 'spoon', 18, 1.6, -0.5, 'cross');
+  }
+  // End stage -> dialogue
+  if (t >= 9600 && entities.length === 0) {
+    startDialogue();
+  }
+}
+
+function updateStage() {
+  if (gameState !== 'stage') return;
+  stageTime++;
+  spawnStageWave();
+}
+
+function updateDialogue() {
+  if (gameState !== 'dialogue') return;
+  if (dialogueState.cooldown > 0) dialogueState.cooldown--;
+  const advance = (keys['z'] || keys[' ']) && dialogueState.cooldown <= 0;
+  if (advance) {
+    dialogueState.lineIndex++;
+    dialogueState.cooldown = 12;
+    sfx('dialogue');
+    if (dialogueState.lineIndex >= dialogueState.lines.length) {
+      dialogueState.active = false;
+      startBoss();
+    }
+  }
+}
+
+function updateEnemies() {
+  for (const e of entities) {
+    if (!e.alive) continue;
+    e.t++;
+    e.x += e.vx;
+    e.y += e.vy;
+    // some gentle homing/curve for certain types
+    if (e.type === 'candy') { e.vx += Math.sin(e.t*0.05)*0.01; }
+    if (e.type === 'heart') { e.x += Math.sin(e.t*0.08)*1.2; }
+    if (e.type === 'note' && e.pattern === 'vortex') { e.vx *= 0.99; }
+
+    // firing
+    e.fireCooldown--;
+    if (e.fireCooldown <= 0) {
+      if (e.y > 30 && e.y < 520 && e.x > -20 && e.x < 500) {
+        shootEnemyPattern(e);
+        // cooldown per pattern
+        if (e.pattern === 'aim') e.fireCooldown = 70;
+        else if (e.pattern === 'fan3') e.fireCooldown = 80;
+        else if (e.pattern === 'down') e.fireCooldown = 50;
+        else if (e.pattern === 'radial') e.fireCooldown = 75;
+        else if (e.pattern === 'spiral') e.fireCooldown = 10;
+        else if (e.pattern === 'sine') e.fireCooldown = 45;
+        else if (e.pattern === 'aimFast') e.fireCooldown = 28;
+        else if (e.pattern === 'cross') e.fireCooldown = 65;
+        else if (e.pattern === 'vortex') e.fireCooldown = 40;
+        else if (e.pattern === 'mixed') e.fireCooldown = 35;
+        else e.fireCooldown = 60;
+      } else {
+        e.fireCooldown = 10;
+      }
+    }
+
+    // cull
+    if (e.y > 700 || e.x < -80 || e.x > 560 || e.y < -120) e.alive = false;
+
+    // collision with player
+    if (player.invuln <= 0 && circleCollide({x:e.x,y:e.y,hitbox:e.r*0.6}, player)) {
+      damagePlayer();
+    }
+  }
+  entities = entities.filter(e => e.alive);
+}
+
+function updatePlayerBullets() {
+  for (const b of playerBullets) {
+    b.x += b.vx; b.y += b.vy;
+    if (b.y < -20 || b.x < -20 || b.x > 500) b.alive = false;
+    if (!b.alive) continue;
+    // hit enemies
+    for (const e of entities) {
+      if (!e.alive) continue;
+      if (circleCollide(b, {x:e.x,y:e.y,hitbox:e.r})) {
+        e.hp -= 1;
+        b.alive = false;
+        addParticle(b.x,b.y,(rng.next()-0.5)*2,(rng.next()-0.5)*2,10,'#9ffff5',2);
+        if (e.hp <= 0) {
+          e.alive = false;
+          sfx('enemyDown');
+          for (let i=0;i<8;i++) addParticle(e.x,e.y,(rng.next()-0.5)*3,(rng.next()-0.5)*3,20,'#7fffea',3);
+        } else {
+          // small hit sound occasionally
+          if ((currentTick & 3) === 0) sfx('hit');
+        }
+        break;
+      }
+    }
+    // hit boss
+    if (b.alive && boss.active && gameState === 'boss') {
+      if (circleCollide(b, {x:boss.x,y:boss.y,hitbox:boss.r})) {
+        boss.hp -= 1;
+        b.alive = false;
+        if ((currentTick & 7) === 0) sfx('hit');
+        addParticle(b.x,b.y,(rng.next()-0.5)*2,1,8,'#ffb3d9',2);
+      }
+    }
+  }
+  playerBullets = playerBullets.filter(b => b.alive);
+}
+
+function damagePlayer() {
+  if (player.invuln > 0 || gameState === 'gameover' || gameState === 'clear') return;
+  player.lives--;
+  player.invuln = 150;
+  sfx('playerHit');
+  // clear nearby bullets for mercy
+  for (const b of bullets) {
+    const dx = b.x - player.x, dy = b.y - player.y;
+    if (dx*dx + dy*dy < 90*90) b.alive = false;
+  }
+  // particles
+  for (let i=0;i<20;i++) addParticle(player.x,player.y,(rng.next()-0.5)*4,(rng.next()-0.5)*4,30,'#7fffea',3);
+  if (player.lives < 0) {
+    gameState = 'gameover';
+    currentAttackName = "GAME OVER";
+  } else {
+    // reset player position a bit
+    player.x = 240; player.y = 550;
+  }
+}
+
+function updateBullets() {
+  for (const b of bullets) {
+    b.x += b.vx;
+    b.y += b.vy;
+    // offscreen cull
+    if (b.x < -40 || b.x > 520 || b.y < -60 || b.y > 700) { b.alive = false; continue; }
+    // graze (visual/score flavor not required, but harmless)
+    if (!b.grazed) {
+      const dx = b.x - player.x, dy = b.y - player.y;
+      if (dx*dx + dy*dy < (b.r + 12)*(b.r + 12)) b.grazed = true;
+    }
+    // collision with player
+    if (player.invuln <= 0 && gameState !== 'gameover' && gameState !== 'clear') {
+      if (circleCollide({x:b.x,y:b.y,hitbox:b.r*0.7}, player)) {
+        b.alive = false;
+        damagePlayer();
+      }
+    }
+  }
+  bullets = bullets.filter(b => b.alive);
+}
+
+function updateParticles() {
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy; p.life--;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function updateBoss() {
+  if (gameState !== 'boss' || !boss.active) return;
+  boss.timer++;
+  bossTime++;
+  bossFire();
+  // phase completion: hp <= 0 or timer >= duration
+  const atk = bossAttacks[boss.phase];
+  if (boss.hp <= 0 || boss.timer >= atk.duration) {
+    const next = boss.phase + 1;
+    if (next >= bossAttacks.length) {
+      // clear
+      boss.active = false;
+      bullets = [];
+      entities = [];
+      gameState = 'clear';
+      currentAttackName = "STAGE CLEARED!";
+      sfx('clear');
+      for (let i=0;i<40;i++) addParticle(boss.x,boss.y,(rng.next()-0.5)*5,(rng.next()-0.5)*5,50,'#7fffea',3);
+    } else {
+      setupBossPhase(next);
+    }
+  }
+  // keep boss on screen
+  boss.x = clamp(boss.x, 40, 440);
+  boss.y = clamp(boss.y, 80, 180);
+}
+
+function update() {
+  if (isPaused) return;
+  currentTick++;
+  bgScroll = (bgScroll + 1) % 640;
+
+  if (gameState === 'stage') {
+    updateStage();
+  } else if (gameState === 'dialogue') {
+    updateDialogue();
+  } else if (gameState === 'boss') {
+    updateBoss();
+  }
+
+  if (gameState !== 'gameover' && gameState !== 'clear') {
+    updatePlayer();
+  } else {
+    // still allow particles to fade
+  }
+
+  updateEnemies();
+  updatePlayerBullets();
+  updateBullets();
+  updateParticles();
+}
+
+function drawBackground() {
+  // dark neon gradient
+  const g = ctx.createLinearGradient(0,0,0,640);
+  g.addColorStop(0,'#120018');
+  g.addColorStop(0.5,'#0a0a1a');
+  g.addColorStop(1,'#1a0a12');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,480,640);
+
+  // scrolling diner tiles / grid
+  ctx.strokeStyle = 'rgba(255, 60, 120, 0.12)';
+  ctx.lineWidth = 1;
+  for (let y = (bgScroll%40)-40; y < 680; y += 40) {
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(480,y); ctx.stroke();
+  }
+  for (let x=0;x<=480;x+=40){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,640); ctx.stroke(); }
+
+  // neon diner sign shapes in background
+  ctx.save();
+  ctx.globalAlpha = 0.18;
+  ctx.strokeStyle = '#ff3f8f';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(40, 60, 120, 50);
+  ctx.strokeStyle = '#39C5BB';
+  ctx.strokeRect(320, 420, 120, 50);
+  ctx.restore();
+
+  // hypnotic spirals (faint)
+  ctx.save();
+  ctx.globalAlpha = 0.12;
+  for (let s=0;s<3;s++) {
+    const cx = [90, 390, 240][s];
+    const cy = [180, 260, 520][s];
+    ctx.strokeStyle = s===1 ? '#39C5BB' : '#ff4fa3';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i=0;i<80;i++) {
+      const a = i*0.25 + bgScroll*0.01;
+      const r = i*1.2;
+      const x = cx + Math.cos(a)*r;
+      const y = cy + Math.sin(a)*r*0.5;
+      if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // TV scanlines
+  ctx.save();
+  ctx.globalAlpha = 0.08;
+  ctx.fillStyle = '#ffffff';
+  for (let y=0;y<640;y+=4) ctx.fillRect(0,y,480,1);
+  ctx.restore();
+
+  // stage border glow
+  ctx.save();
+  ctx.strokeStyle = 'rgba(57,197,187,0.25)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(2,2,476,636);
+  ctx.restore();
+}
+
+function drawPlayer() {
+  const x = player.x, y = player.y;
+  ctx.save();
+  // invuln flicker
+  if (player.invuln > 0 && (currentTick % 4 < 2)) ctx.globalAlpha = 0.5;
+
+  // twin tails (teal)
+  ctx.fillStyle = '#39C5BB';
+  ctx.strokeStyle = '#0b3a36';
+  ctx.lineWidth = 2;
+  // left tail
+  ctx.beginPath();
+  ctx.moveTo(x-10,y-6); ctx.lineTo(x-28,y+18); ctx.lineTo(x-14,y+22); ctx.lineTo(x-6,y+4); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  // right tail
+  ctx.beginPath();
+  ctx.moveTo(x+10,y-6); ctx.lineTo(x+28,y+18); ctx.lineTo(x+14,y+22); ctx.lineTo(x+6,y+4); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+
+  // hair/body silhouette
+  ctx.fillStyle = '#2fd3c7';
+  ctx.beginPath();
+  ctx.moveTo(x, y-18); // top
+  ctx.lineTo(x+10, y-6);
+  ctx.lineTo(x+8, y+10);
+  ctx.lineTo(x-8, y+10);
+  ctx.lineTo(x-10, y-6);
+  ctx.closePath();
+  ctx.fill(); ctx.stroke();
+
+  // face
+  ctx.fillStyle = '#ffe7d6';
+  ctx.beginPath();
+  ctx.arc(x, y-6, 6, 0, Math.PI*2);
+  ctx.fill();
+  ctx.strokeStyle = '#0b3a36';
+  ctx.stroke();
+
+  // bangs
+  ctx.fillStyle = '#39C5BB';
+  ctx.beginPath();
+  ctx.moveTo(x-7,y-10); ctx.lineTo(x-2,y-2); ctx.lineTo(x+1,y-10); ctx.lineTo(x+4,y-2); ctx.lineTo(x+7,y-10);
+  ctx.lineTo(x+6,y-13); ctx.lineTo(x-6,y-13); ctx.closePath();
+  ctx.fill();
+
+  // eyes
+  ctx.fillStyle = '#1a6f6a';
+  ctx.fillRect(x-4,y-7,2,2); ctx.fillRect(x+2,y-7,2,2);
+
+  // tie/skirt accent
+  ctx.fillStyle = '#1a1a2a';
+  ctx.fillRect(x-7,y+10,14,5);
+  ctx.strokeStyle = '#39C5BB';
+  ctx.strokeRect(x-7,y+10,14,5);
+
+  // arm holding mic note
+  ctx.strokeStyle = '#39C5BB';
+  ctx.beginPath(); ctx.moveTo(x+6,y+2); ctx.lineTo(x+14,y-4); ctx.stroke();
+
+  // focus hitbox
+  if (keys['shift']) {
+    ctx.beginPath();
+    ctx.arc(x,y,player.hitbox+2,0,Math.PI*2);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x,y,player.hitbox,0,Math.PI*2);
+    ctx.fillStyle = '#ff4fa3';
+    ctx.fill();
+  } else {
+    // small core hint
+    ctx.beginPath(); ctx.arc(x,y,2,0,Math.PI*2); ctx.fillStyle='rgba(255,255,255,0.6)'; ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawBoss() {
+  if (!boss.active && gameState !== 'clear') return;
+  const x = boss.x, y = boss.y;
+  ctx.save();
+  // aura
+  ctx.globalAlpha = 0.2;
+  ctx.fillStyle = '#ff4f8b';
+  ctx.beginPath(); ctx.arc(x,y,38,0,Math.PI*2); ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // drill hair (red)
+  ctx.fillStyle = '#e2445c';
+  ctx.strokeStyle = '#5a1020';
+  ctx.lineWidth = 2;
+  // left drill
+  ctx.beginPath();
+  ctx.moveTo(x-12,y-8); ctx.lineTo(x-34,y+2); ctx.lineTo(x-28,y+16); ctx.lineTo(x-18,y+10); ctx.lineTo(x-24,y+28); ctx.lineTo(x-10,y+14); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  // right drill
+  ctx.beginPath();
+  ctx.moveTo(x+12,y-8); ctx.lineTo(x+34,y+2); ctx.lineTo(x+28,y+16); ctx.lineTo(x+18,y+10); ctx.lineTo(x+24,y+28); ctx.lineTo(x+10,y+14); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+
+  // body/dress
+  ctx.fillStyle = '#2a121a';
+  ctx.beginPath();
+  ctx.moveTo(x-12,y+4); ctx.lineTo(x+12,y+4); ctx.lineTo(x+18,y+26); ctx.lineTo(x-18,y+26); ctx.closePath();
+  ctx.fill(); ctx.strokeStyle='#ff6b9a'; ctx.stroke();
+
+  // head
+  ctx.fillStyle = '#ffe7d6';
+  ctx.beginPath(); ctx.arc(x,y-8,8,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle = '#5a1020'; ctx.stroke();
+
+  // hair top
+  ctx.fillStyle = '#e2445c';
+  ctx.beginPath();
+  ctx.moveTo(x-9,y-12); ctx.lineTo(x-4,y-2); ctx.lineTo(x,y-12); ctx.lineTo(x+4,y-2); ctx.lineTo(x+9,y-12);
+  ctx.lineTo(x+8,y-18); ctx.lineTo(x-8,y-18); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+
+  // eyes
+  ctx.fillStyle = '#a0102a';
+  ctx.fillRect(x-4,y-10,2,2); ctx.fillRect(x+2,y-10,2,2);
+  // smug smile
+  ctx.strokeStyle = '#a0102a';
+  ctx.beginPath(); ctx.arc(x,y-5,3,0.1,Math.PI-0.1); ctx.stroke();
+
+  // microphone
+  ctx.strokeStyle = '#c0c0c0';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x+14,y+10); ctx.lineTo(x+24,y-6); ctx.stroke();
+  ctx.fillStyle = '#808090';
+  ctx.beginPath(); ctx.arc(x+25,y-8,4,0,Math.PI*2); ctx.fill(); ctx.strokeStyle='#ffd2e0'; ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawEnemy(e) {
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.strokeStyle = '#111';
+  ctx.lineWidth = 1.5;
+  if (e.type === 'spoon') {
+    // spoon
+    ctx.fillStyle = '#cfd8ff';
+    ctx.beginPath(); ctx.ellipse(0,-2,5,7,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#aeb8e8';
+    ctx.fillRect(-2,4,4,10); ctx.strokeRect(-2,4,4,10);
+  } else if (e.type === 'fork') {
+    ctx.fillStyle = '#ffd8b0';
+    ctx.fillRect(-5,-10,2,8); ctx.fillRect(-1,-10,2,8); ctx.fillRect(3,-10,2,8);
+    ctx.strokeRect(-5,-10,2,8); ctx.strokeRect(-1,-10,2,8); ctx.strokeRect(3,-10,2,8);
+    ctx.fillRect(-5,-2,10,4); ctx.strokeRect(-5,-2,10,4);
+    ctx.fillRect(-2,2,4,10); ctx.strokeRect(-2,2,4,10);
+  } else if (e.type === 'note') {
+    ctx.fillStyle = '#7fffea';
+    ctx.beginPath(); ctx.arc(-4,6,4,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(6,3,4,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillRect(0,-10,2,16); ctx.fillRect(10,-13,2,16);
+    ctx.strokeRect(0,-10,2,16); ctx.strokeRect(10,-13,2,16);
+    ctx.fillRect(0,-13,12,3); ctx.strokeRect(0,-13,12,3);
+  } else if (e.type === 'tv') {
+    ctx.fillStyle = '#303050';
+    ctx.fillRect(-12,-9,24,18); ctx.strokeStyle='#8af7ff'; ctx.strokeRect(-12,-9,24,18);
+    ctx.fillStyle = '#111';
+    ctx.fillRect(-9,-6,18,12);
+    // static lines
+    ctx.strokeStyle = '#7fffea';
+    ctx.beginPath(); ctx.moveTo(-7,-2); ctx.lineTo(7,-2); ctx.moveTo(-7,2); ctx.lineTo(7,2); ctx.stroke();
+    ctx.fillStyle = '#ff4f8b'; ctx.fillRect(8,-4,2,2);
+    // antenna
+    ctx.strokeStyle='#c0c0c0'; ctx.beginPath(); ctx.moveTo(-4,-9); ctx.lineTo(-10,-16); ctx.moveTo(4,-9); ctx.lineTo(10,-16); ctx.stroke();
+  } else if (e.type === 'candy') {
+    // spiral lollipop
+    ctx.fillStyle = '#ffb3de';
+    ctx.beginPath(); ctx.arc(0,-2,8,0,Math.PI*2); ctx.fill(); ctx.strokeStyle='#b02060'; ctx.stroke();
+    ctx.strokeStyle = '#ff3f9a';
+    ctx.beginPath();
+    for(let i=0;i<20;i++){ const a=i*0.5; const r=i*0.35; const px=Math.cos(a)*r, py=-2+Math.sin(a)*r; if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py); }
+    ctx.stroke();
+    ctx.fillStyle = '#fff0a8'; ctx.fillRect(-2,6,4,10); ctx.strokeStyle='#b09040'; ctx.strokeRect(-2,6,4,10);
+  } else if (e.type === 'heart') {
+    ctx.fillStyle = '#ff5f93';
+    ctx.strokeStyle = '#8a1035';
+    ctx.beginPath();
+    ctx.moveTo(0,10);
+    ctx.bezierCurveTo(-12,2,-12,-10,0,-4);
+    ctx.bezierCurveTo(12,-10,12,2,0,10);
+    ctx.fill(); ctx.stroke();
+  } else if (e.type === 'mic') {
+    ctx.fillStyle = '#505060';
+    ctx.fillRect(-3,0,6,12); ctx.strokeStyle='#d0d0d8'; ctx.strokeRect(-3,0,6,12);
+    ctx.fillStyle = '#8a8aa0';
+    ctx.beginPath(); ctx.arc(0,-5,6,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = '#303040';
+    ctx.beginPath(); ctx.moveTo(-4,-7); ctx.lineTo(4,-7); ctx.moveTo(-5,-5); ctx.lineTo(5,-5); ctx.moveTo(-4,-3); ctx.lineTo(4,-3); ctx.stroke();
+  } else {
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(0,0,8,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBullet(b) {
+  ctx.save();
+  ctx.translate(b.x,b.y);
+  const r = b.r;
+  if (b.type === 'note') {
+    ctx.fillStyle = b.color || '#9fffea';
+    ctx.strokeStyle = '#103030';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(-r*0.4,r*0.3,r*0.55,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillRect(r*0.1,-r,1.5,r*1.3);
+  } else if (b.type === 'heart') {
+    ctx.fillStyle = b.color || '#ff6f91';
+    ctx.strokeStyle = '#601020';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0,r*0.8);
+    ctx.bezierCurveTo(-r,0,-r,-r*0.8,0,-r*0.3);
+    ctx.bezierCurveTo(r,-r*0.8,r,0,0,r*0.8);
+    ctx.fill(); ctx.stroke();
+  } else if (b.type === 'fork') {
+    ctx.fillStyle = b.color || '#ffd2a6';
+    ctx.strokeStyle = '#604020';
+    ctx.lineWidth = 1;
+    ctx.fillRect(-r*0.6,-r, r*0.3, r*0.8); ctx.fillRect(-r*0.1,-r, r*0.3, r*0.8); ctx.fillRect(r*0.4,-r, r*0.3, r*0.8);
+    ctx.fillRect(-r*0.6,-r*0.2, r*1.3, r*0.4);
+    ctx.fillRect(-r*0.15,r*0.2, r*0.3, r*0.9);
+    ctx.strokeRect(-r*0.15,r*0.2,r*0.3,r*0.9);
+  } else if (b.type === 'spoon') {
+    ctx.fillStyle = b.color || '#d0dcff';
+    ctx.strokeStyle = '#405070';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.ellipse(0,-r*0.2,r*0.55,r*0.8,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillRect(-r*0.15,r*0.4,r*0.3,r*0.9); ctx.strokeRect(-r*0.15,r*0.4,r*0.3,r*0.9);
+  } else if (b.type === 'tv') {
+    ctx.fillStyle = '#202040';
+    ctx.strokeStyle = b.color || '#8ff7ff';
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(-r,-r*0.8,r*2,r*1.6); ctx.strokeRect(-r,-r*0.8,r*2,r*1.6);
+    ctx.fillStyle = b.color || '#8ff7ff';
+    ctx.fillRect(-r*0.4,-r*0.2,r*0.8,r*0.4);
+  } else if (b.type === 'candy') {
+    ctx.fillStyle = b.color || '#ff9adf';
+    ctx.strokeStyle = '#702060';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(0,0,r*0.9,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = '#fff';
+    ctx.beginPath(); ctx.arc(0,0,r*0.45,0,Math.PI*2); ctx.stroke();
+  } else if (b.type === 'mic') {
+    ctx.fillStyle = b.color || '#ffe96b';
+    ctx.strokeStyle = '#605010';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(0,-r*0.2,r*0.6,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#b0b0b0';
+    ctx.fillRect(-r*0.2,r*0.2,r*0.4,r*0.9);
+  } else {
+    ctx.fillStyle = b.color || '#fff';
+    ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#000'; ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawPlayerBullets() {
+  for (const b of playerBullets) {
+    ctx.save();
+    ctx.translate(b.x,b.y);
+    // teal note/star shot
+    ctx.fillStyle = '#7fffea';
+    ctx.strokeStyle = '#1a6a62';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i=0;i<5;i++) {
+      const a = -Math.PI/2 + i*Math.PI*2/5;
+      const rr = (i%2===0)?5:2.2;
+      const px = Math.cos(a)*rr, py = Math.sin(a)*rr;
+      if(i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+    }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x-p.size/2, p.y-p.size/2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(0,0,480,42);
+  ctx.fillStyle = '#e8f7ff';
+  ctx.font = '14px Courier New';
+  ctx.fillText(`Lives: ${Math.max(0, player.lives)}`, 10, 18);
+  const timeSec = (stageTime / 60).toFixed(1);
+  ctx.fillText(`Stage: ${timeSec}s`, 120, 18);
+  ctx.fillText(`Tick: ${currentTick}`, 250, 18);
+
+  ctx.fillStyle = '#ffd7ef';
+  ctx.fillText(`Attack: ${currentAttackName}`, 10, 36);
+
+  if (boss.active && gameState === 'boss') {
+    const atk = bossAttacks[boss.phase];
+    const remaining = Math.max(0, Math.ceil((atk.duration - boss.timer)/60));
+    ctx.fillStyle = '#ffb3d9';
+    ctx.fillText(`Boss HP: ${Math.max(0,boss.hp)}/${boss.maxHp}`, 300, 18);
+    const timerLabel = atk.type === 'spell' ? 'Spell Time' : 'Time';
+    ctx.fillText(`${timerLabel}: ${remaining}s`, 300, 36);
+    // HP bar
+    ctx.fillStyle = '#331020';
+    ctx.fillRect(10, 44, 460, 8);
+    ctx.fillStyle = atk.type === 'spell' ? '#ff5fa2' : '#7fffea';
+    ctx.fillRect(10, 44, 460 * clamp(boss.hp/boss.maxHp,0,1), 8);
+    ctx.strokeStyle = '#fff';
+    ctx.strokeRect(10,44,460,8);
+    // phase markers
+    ctx.fillStyle = '#fff';
+    ctx.font = '12px Courier New';
+    ctx.fillText(`Phase ${boss.phase+1}/6 (${atk.type.toUpperCase()})`, 350, 62);
+  }
+  ctx.restore();
+}
+
+function drawDialogue() {
+  if (gameState !== 'dialogue') return;
+  const line = dialogueState.lines[dialogueState.lineIndex];
+  if (!line) return;
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(0, 380, 480, 260);
+
+  // portrait boxes
+  // Miku left
+  ctx.globalAlpha = line.side === 'left' ? 1.0 : 0.4;
+  ctx.fillStyle = '#103a38';
+  ctx.fillRect(20, 400, 110, 120);
+  ctx.strokeStyle = '#39C5BB'; ctx.lineWidth = 2; ctx.strokeRect(20,400,110,120);
+  // simple Miku portrait
+  ctx.fillStyle = '#39C5BB';
+  ctx.fillRect(45,430,60,70);
+  ctx.fillStyle = '#ffe7d6';
+  ctx.beginPath(); ctx.arc(75,430,20,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#39C5BB';
+  ctx.fillRect(50,405,10,45); ctx.fillRect(90,405,10,45); // tails
+  ctx.fillStyle='#1a6f6a'; ctx.fillRect(68,428,4,4); ctx.fillRect(82,428,4,4);
+
+  // Teto right
+  ctx.globalAlpha = line.side === 'right' ? 1.0 : 0.4;
+  ctx.fillStyle = '#3a1018';
+  ctx.fillRect(350, 400, 110, 120);
+  ctx.strokeStyle = '#ff5f8f'; ctx.lineWidth = 2; ctx.strokeRect(350,400,110,120);
+  ctx.fillStyle = '#e2445c';
+  ctx.beginPath(); ctx.moveTo(390,470); ctx.lineTo(370,520); ctx.lineTo(390,505); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(420,470); ctx.lineTo(440,520); ctx.lineTo(420,505); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#2a121a'; ctx.fillRect(385,455,40,45);
+  ctx.fillStyle = '#ffe7d6'; ctx.beginPath(); ctx.arc(405,440,20,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#a0102a'; ctx.fillRect(398,438,4,4); ctx.fillRect(412,438,4,4);
+
+  ctx.globalAlpha = 1;
+  // text box
+  ctx.fillStyle = 'rgba(10,10,20,0.85)';
+  ctx.fillRect(20, 540, 440, 80);
+  ctx.strokeStyle = line.side === 'left' ? '#39C5BB' : '#ff5f8f';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(20,540,440,80);
+
+  ctx.fillStyle = line.side === 'left' ? '#7fffea' : '#ff9ec0';
+  ctx.font = 'bold 16px Courier New';
+  ctx.fillText(line.speaker, 35, 562);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '14px Courier New';
+  wrapText(line.text, 35, 585, 410, 18);
+
+  ctx.fillStyle = '#aaaaaa';
+  ctx.font = '12px Courier New';
+  ctx.fillText(`[${dialogueState.lineIndex+1}/10] Press Z/Space`, 300, 612);
+  ctx.restore();
+}
+
+function wrapText(text, x, y, maxWidth, lineHeight) {
+  const words = text.split(' ');
+  let line = '';
+  let yy = y;
+  for (let n=0;n<words.length;n++) {
+    const test = line + words[n] + ' ';
+    if (ctx.measureText(test).width > maxWidth && n > 0) {
+      ctx.fillText(line, x, yy);
+      line = words[n] + ' ';
+      yy += lineHeight;
+    } else {
+      line = test;
+    }
+  }
+  ctx.fillText(line, x, yy);
+}
+
+function drawOverlay() {
+  if (gameState === 'gameover') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0,0,480,640);
+    ctx.fillStyle = '#ff5f8f';
+    ctx.font = 'bold 42px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText('GAME OVER', 240, 280);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '18px Courier New';
+    ctx.fillText('The broadcast took over...', 240, 330);
+    ctx.fillText('Press F5 / Refresh to retry', 240, 370);
+    ctx.textAlign = 'start';
+    ctx.restore();
+  } else if (gameState === 'clear') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(0,0,480,640);
+    ctx.fillStyle = '#7fffea';
+    ctx.font = 'bold 38px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText('STAGE CLEARED!', 240, 260);
+    ctx.fillStyle = '#ffd7ef';
+    ctx.font = '18px Courier New';
+    ctx.fillText('Miku broke the Mesmerizer signal!', 240, 310);
+    ctx.fillText('The neon diner fades to silence.', 240, 340);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Press F5 / Refresh to play again', 240, 390);
+    ctx.textAlign = 'start';
+    ctx.restore();
+  } else if (isPaused) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fillRect(0,0,480,640);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 36px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText('PAUSED', 240, 320);
+    ctx.font = '16px Courier New';
+    ctx.fillText('Press P to resume', 240, 355);
+    ctx.textAlign = 'start';
+    ctx.restore();
+  }
+}
+
+function render() {
+  ctx.clearRect(0,0,480,640);
+  drawBackground();
+
+  // draw entities
+  for (const e of entities) drawEnemy(e);
+
+  // boss
+  drawBoss();
+
+  // player bullets
+  drawPlayerBullets();
+
+  // player
+  drawPlayer();
+
+  // enemy bullets (on top for readability)
+  for (const b of bullets) drawBullet(b);
+
+  // particles
+  drawParticles();
+
+  // HUD and overlays
+  drawHUD();
+  drawDialogue();
+  drawOverlay();
+}
+
+// --- CORE LOOP (DO NOT MODIFY) ---
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const delta = timestamp - lastTime;
+  lastTime = timestamp;
+  accumulator += delta;
+  while (accumulator >= TICK_MS) {
+    update();
+    accumulator -= TICK_MS;
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

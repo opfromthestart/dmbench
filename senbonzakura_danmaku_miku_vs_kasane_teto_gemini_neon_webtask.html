@@ -1,0 +1,1767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Senbonzakura Danmaku — Miku vs. Kasane Teto</title>
+<style>
+  body { margin: 0; background: #07050f; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; user-select: none; }
+  canvas { background: #0a0a1a; image-rendering: pixelated; box-shadow: 0 0 28px rgba(255, 110, 180, 0.35), 0 0 60px rgba(57, 240, 232, 0.15); border: 2px solid #3a234d; max-height: 98vh; max-width: 98vw; aspect-ratio: 480 / 640; }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640"></canvas>
+<script>
+// --- HEADER COMMENT ---
+// Title: Senbonzakura Danmaku — Taisho Night of a Thousand Blossoms
+// Lore: Hatsune Miku (Player) vs. Kasane Teto (Boss) in a Taisho-Roman moonlit cherry-blossom world inspired by "Senbonzakura".
+// Seed: 42 (Deterministic Mulberry32 PRNG; strictly deterministic, no unseeded RNG)
+// Controls: Arrows/WASD (Move), Z/Space (Shoot), Shift (Focus/Slow + Hitbox), P (Pause), M (Mute Audio)
+// Structure: 10 Stage Waves -> 10-Line Pre-Boss Dialogue (paused timer) -> 6-Phase Boss Fight (NS, S, NS, S, NS, S)
+// Timeline Mapping (60 ticks/sec, ~4:50–5:00 / 16,500–18,000 ticks total):
+//   - Stage Section (0:00–2:30 | stageTime 0..9,000 ticks):
+//       Wave 1 (60..900): Lantern Procession      | Wave 2 (900..1800): Twin Bell Chime
+//       Wave 3 (1800..2700): Baguette Corridor    | Wave 4 (2700..3600): Folding Fan Blossom
+//       Wave 5 (3600..4500): Gramophone Resonance | Wave 6 (4500..5400): Crossfire Torii
+//       Wave 7 (5400..6300): Twin-Drill Vanguard  | Wave 8 (6300..7200): Harmonic Cage
+//       Wave 9 (7200..8100): Baguette Armada      | Wave 10 (8100..8940): Senbonzakura Finale
+//   - Dialogue Section (triggered at stageTime 9,000; stageTime paused; 10 lines, auto-advances every 90 ticks or on Z/Space)
+//   - Boss Section (2:30–5:00 | ~7,500–9,000 ticks across 6 phases: NS, S, NS, S, NS, S):
+//       Phase 0 [NS 1] (1200t / 3600 HP): Crimson Drill Overture
+//       Phase 1 [SP 1] (1620t / 4800 HP): Bread Sign "Baguette Symphony No. 31"
+//       Phase 2 [NS 2] (1200t / 3800 HP): UTAU Harmonics: Overdrive
+//       Phase 3 [SP 2] (1680t / 5200 HP): Sakura Sign "Thousand Petals of Taisho"
+//       Phase 4 [NS 3] (1200t / 4000 HP): Chimera Tempo: 0401 BPM
+//       Phase 5 [SP 3] (2100t / 6500 HP): Encore "Teto Territory — Eternal Senbonzakura"
+
+// --- DETERMINISM & CORE ---
+const SEED = 42;
+class PRNG {
+  constructor(seed) { this.state = seed; }
+  next() {
+    this.state = (this.state + 0x6D2B79F5) | 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  range(min, max) { return min + this.next() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+const rng = new PRNG(SEED);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TICK_RATE = 60;
+const TICK_MS = 1000 / TICK_RATE;
+let lastTime = 0, accumulator = 0, currentTick = 0, isPaused = false;
+
+// --- INPUT ---
+const keys = {};
+let isMuted = false;
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  keys[k] = true;
+  if (k === 'p') isPaused = !isPaused;
+  if (k === 'm') isMuted = !isMuted;
+  if (k === 'z' || e.key === ' ') {
+    keys['shoot'] = true;
+    if (dialogueState.active && dialogueState.timer > 18) {
+      dialogueState.timer = 91;
+    }
+  }
+});
+window.addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = false;
+  if (k === 'z' || e.key === ' ') keys['shoot'] = false;
+});
+
+// --- GAME STATE ---
+let entities = [];
+let bullets = [];
+let player = { x: 240, y: 550, r: 3, hitbox: 2.5, speed: 4.5, focusSpeed: 2.0, lives: 3, invuln: 0, shootCooldown: 0 };
+let boss = { x: 240, y: 120, r: 24, hp: 0, maxHp: 0, phase: 0, timer: 0, active: false };
+let stageTime = 0; // in ticks
+let currentAttackName = "Stage Start: Night of a Thousand Blossoms";
+let dialogueState = { active: false, lineIndex: 0, timer: 0, lines: [] };
+
+// --- EXTENDED GAMEPLAY STATE ---
+const W = 480, H = 640;
+let playerBullets = [];
+let particles = [];
+let bgPetals = [];
+let score = 0;
+let graze = 0;
+let gameState = 'playing'; // 'playing' | 'gameover' | 'cleared'
+let screenShake = 0;
+let spellBannerTimer = 0;
+let spellBannerText = "";
+let bossTransitionTimer = 0;
+let bossTargetX = 240, bossTargetY = 120;
+let bossPhaseMaxTimer = 1200;
+let playerTilt = 0;
+let dialogueTriggered = false;
+let stageClearedClearTimer = 0;
+
+// --- BOSS PHASE DEFINITIONS (EXACTLY 6: NS, S, NS, S, NS, S) ---
+const BOSS_PHASES = [
+  { type: 'NS', name: 'Crimson Drill Overture',                       hp: 3600, duration: 1200 },
+  { type: 'S',  name: 'Bread Sign "Baguette Symphony No. 31"',        hp: 4800, duration: 1620 },
+  { type: 'NS', name: 'UTAU Harmonics: Overdrive',                    hp: 3800, duration: 1200 },
+  { type: 'S',  name: 'Sakura Sign "Thousand Petals of Taisho"',      hp: 5200, duration: 1680 },
+  { type: 'NS', name: 'Chimera Tempo: 0401 BPM',                      hp: 4000, duration: 1200 },
+  { type: 'S',  name: 'Encore "Teto Territory — Eternal Senbonzakura"', hp: 6500, duration: 2100 }
+];
+
+// --- 10-LINE DIALOGUE SEQUENCE ---
+dialogueState.lines = [
+  { speaker: 'Teto', side: 'right', text: "Well, well! Look who wandered under the thousand cherry trees—the famous cyan diva herself!" },
+  { speaker: 'Miku', side: 'left',  text: "Kasane Teto? Were those floating baguettes and gramophones all your doing?" },
+  { speaker: 'Teto', side: 'right', text: "Of course! Every festival plays Senbonzakura, and nobody ever hands the microphone to a chimera!" },
+  { speaker: 'Miku', side: 'left',  text: "You turned the shrine lanterns into bullet turrets! The whole moonlit bridge is overflowing with sakura!" },
+  { speaker: 'Teto', side: 'right', text: "Call it stage lighting! Twin drills beat twin tails in Taisho-Roman style any night of the week." },
+  { speaker: 'Miku', side: 'left',  text: "Music isn't about drowning out everyone else's voice—it's about singing together!" },
+  { speaker: 'Teto', side: 'right', text: "Save the lecture for the encore, Miku! If you want the center stage back, dance through my symphony!" },
+  { speaker: 'Miku', side: 'left',  text: "Fine by me! I'll match your tempo note for note—even if you throw an entire bakery at me." },
+  { speaker: 'Teto', side: 'right', text: "Heh, thirty-one years of chimera spirit says you'll blink first! Ready your leeks!" },
+  { speaker: 'Miku', side: 'left',  text: "Pitch locked, rhythm set! Let's make this cherry-blossom night unforgettable!" }
+];
+
+// --- AUDIO CONTEXT (Procedural Music & SFX) ---
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+window.addEventListener('keydown', initAudio, { once: true });
+window.addEventListener('mousedown', initAudio, { once: true });
+
+function playTone(freq, type, duration, vol, slideTo = null) {
+  if (!audioCtx || isMuted || audioCtx.state !== 'running') return;
+  const now = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, now);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), now + duration);
+  gain.gain.setValueAtTime(vol, now);
+  gain.gain.exponentialRampToValueAtTime(0.0008, now + duration);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start(now);
+  osc.stop(now + duration);
+}
+
+function playSFX(kind) {
+  if (!audioCtx || isMuted || audioCtx.state !== 'running') return;
+  if (kind === 'shoot') {
+    playTone(880, 'triangle', 0.04, 0.025, 1180);
+  } else if (kind === 'hit') {
+    playTone(320, 'square', 0.03, 0.02, 220);
+  } else if (kind === 'kill') {
+    playTone(520, 'triangle', 0.11, 0.06, 180);
+    playTone(780, 'sine', 0.09, 0.04, 1040);
+  } else if (kind === 'graze') {
+    playTone(1560, 'sine', 0.035, 0.025, 2090);
+  } else if (kind === 'spell') {
+    playTone(440, 'sawtooth', 0.25, 0.06, 880);
+    playTone(659.25, 'triangle', 0.35, 0.07, 1318.5);
+  } else if (kind === 'playerHit') {
+    playTone(180, 'sawtooth', 0.35, 0.11, 48);
+    playTone(110, 'square', 0.4, 0.09, 40);
+  } else if (kind === 'phaseClear') {
+    playTone(587.33, 'triangle', 0.18, 0.07, 880);
+    playTone(880, 'sine', 0.28, 0.07, 1174.66);
+  } else if (kind === 'chime') {
+    playTone(1046.5, 'sine', 0.14, 0.045, 1318.5);
+  } else if (kind === 'victory') {
+    playTone(587.33, 'triangle', 0.4, 0.08, 1174.66);
+    playTone(880, 'sine', 0.5, 0.07, 1760);
+  }
+}
+
+// Deterministic Taisho-pentatonic procedural BGM driven strictly by currentTick
+// D minor / Hirajoshi-inspired melody (Senbonzakura spirit, original motif)
+const STAGE_MELODY = [
+  587.33, 0, 659.25, 698.46, 880.00, 0, 698.46, 659.25,
+  587.33, 523.25, 440.00, 0, 523.25, 587.33, 659.25, 0,
+  698.46, 0, 880.00, 932.33, 880.00, 698.46, 659.25, 587.33,
+  523.25, 587.33, 659.25, 440.00, 587.33, 0, 0, 0
+];
+const STAGE_BASS = [
+  146.83, 146.83, 220.00, 146.83, 174.61, 174.61, 220.00, 174.61,
+  130.81, 130.81, 196.00, 130.81, 146.83, 146.83, 220.00, 164.81
+];
+const BOSS_MELODY = [
+  880.00, 932.33, 880.00, 698.46, 880.00, 0, 1174.66, 1046.50,
+  932.33, 880.00, 698.46, 659.25, 698.46, 880.00, 659.25, 587.33,
+  880.00, 1046.50, 1174.66, 1318.51, 1174.66, 932.33, 880.00, 698.46,
+  659.25, 698.46, 880.00, 1174.66, 1046.50, 880.00, 587.33, 0
+];
+const BOSS_BASS = [
+  146.83, 293.66, 146.83, 220.00, 116.54, 233.08, 130.81, 261.63,
+  146.83, 293.66, 174.61, 220.00, 164.81, 220.00, 146.83, 220.00
+];
+
+function updateBGM() {
+  if (!audioCtx || isMuted || audioCtx.state !== 'running' || gameState !== 'playing') return;
+  const stepTicks = boss.active ? 7 : 9;
+  if (currentTick % stepTicks !== 0) return;
+  const step = Math.floor(currentTick / stepTicks);
+  const mel = boss.active ? BOSS_MELODY : STAGE_MELODY;
+  const bas = boss.active ? BOSS_BASS : STAGE_BASS;
+  const note = mel[step % mel.length];
+  if (note > 0) {
+    playTone(note, boss.active ? 'square' : 'triangle', boss.active ? 0.11 : 0.14, boss.active ? 0.026 : 0.032);
+  }
+  if (step % 2 === 0) {
+    const b = bas[(step >> 1) % bas.length];
+    playTone(b, 'triangle', 0.16, 0.035);
+  }
+}
+
+// --- COLLISION ---
+function circleCollide(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return (dx*dx + dy*dy) < ((a.r || a.hitbox) + (b.r || b.hitbox)) ** 2;
+}
+
+// --- PROCEDURAL NEO-UKIYO-E SPRITE ATLAS (OFFSCREEN CANVASES, COHESIVE STYLE) ---
+const SPRITES = {};
+function makeSprite(w, h, drawFn) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  g.imageSmoothingEnabled = false;
+  drawFn(g, w, h);
+  return c;
+}
+
+function buildSprites() {
+  const INK = '#130b20';
+  const CYAN = '#39f0e8';
+  const CYAN_DARK = '#1696a8';
+  const CRIMSON = '#ff2e55';
+  const CRIMSON_DARK = '#9c1434';
+  const SAKURA = '#ff8cc6';
+  const SAKURA_LIGHT = '#ffd4ec';
+  const GOLD = '#ffd166';
+  const GOLD_DARK = '#b87618';
+  const IVORY = '#fff6e8';
+  const NAVY = '#1c1836';
+
+  // 1. PLAYER: Hatsune Miku (Taisho Senbonzakura Uniform, Cyan Twin Tails)
+  SPRITES.miku = makeSprite(36, 40, (g) => {
+    // Flowing twin tails
+    g.fillStyle = INK;
+    g.beginPath(); g.ellipse(7, 22, 6, 13, 0.25, 0, Math.PI * 2); g.fill();
+    g.beginPath(); g.ellipse(29, 22, 6, 13, -0.25, 0, Math.PI * 2); g.fill();
+    g.fillStyle = CYAN_DARK;
+    g.beginPath(); g.ellipse(7, 22, 4.5, 11.5, 0.25, 0, Math.PI * 2); g.fill();
+    g.beginPath(); g.ellipse(29, 22, 4.5, 11.5, -0.25, 0, Math.PI * 2); g.fill();
+    g.fillStyle = CYAN;
+    g.beginPath(); g.ellipse(6.5, 20, 3, 9, 0.25, 0, Math.PI * 2); g.fill();
+    g.beginPath(); g.ellipse(29.5, 20, 3, 9, -0.25, 0, Math.PI * 2); g.fill();
+
+    // Taisho coat / skirt
+    g.fillStyle = INK;
+    g.beginPath(); g.moveTo(18, 16); g.lineTo(8, 35); g.lineTo(28, 35); g.closePath(); g.fill();
+    g.fillStyle = NAVY;
+    g.beginPath(); g.moveTo(18, 17); g.lineTo(10, 33); g.lineTo(26, 33); g.closePath(); g.fill();
+    // Gold buttons & sakura sash
+    g.fillStyle = CRIMSON;
+    g.fillRect(13, 25, 10, 3);
+    g.fillStyle = GOLD;
+    g.fillRect(17, 19, 2, 2); g.fillRect(17, 22, 2, 2);
+
+    // Head & Taisho cap
+    g.fillStyle = INK;
+    g.beginPath(); g.arc(18, 13, 8, 0, Math.PI * 2); g.fill();
+    g.fillStyle = CYAN;
+    g.beginPath(); g.arc(18, 13, 6.5, 0, Math.PI * 2); g.fill();
+    // Red hair ribbons
+    g.fillStyle = CRIMSON;
+    g.fillRect(9, 10, 4, 4); g.fillRect(23, 10, 4, 4);
+    // Military-style Taisho cap crown
+    g.fillStyle = NAVY;
+    g.fillRect(12, 4, 12, 5);
+    g.fillStyle = GOLD;
+    g.fillRect(16, 5, 4, 2);
+  });
+
+  // 2. BOSS: Kasane Teto (Crimson Twin Drills, Taisho Brass Coat, Chimera Flair)
+  SPRITES.teto = makeSprite(56, 56, (g) => {
+    // Chimera light-wing accent
+    g.fillStyle = 'rgba(255, 46, 85, 0.35)';
+    g.beginPath(); g.moveTo(28, 26); g.lineTo(2, 14); g.lineTo(8, 34); g.closePath(); g.fill();
+    g.beginPath(); g.moveTo(28, 26); g.lineTo(54, 14); g.lineTo(48, 34); g.closePath(); g.fill();
+
+    // Signature Twin Crimson Drills (segmented spirals)
+    for (const dir of [-1, 1]) {
+      const bx = 28 + dir * 15;
+      for (let i = 0; i < 4; i++) {
+        const w = 9 - i * 1.4;
+        const y = 16 + i * 6;
+        g.fillStyle = INK;
+        g.beginPath(); g.ellipse(bx + dir * i * 1.2, y, w + 1.5, 4.5, dir * 0.2, 0, Math.PI * 2); g.fill();
+        g.fillStyle = i % 2 === 0 ? CRIMSON : CRIMSON_DARK;
+        g.beginPath(); g.ellipse(bx + dir * i * 1.2, y, w, 3.2, dir * 0.2, 0, Math.PI * 2); g.fill();
+        g.fillStyle = SAKURA_LIGHT;
+        g.fillRect(bx + dir * i * 1.2 - 2, y - 1, 4, 1.5);
+      }
+    }
+
+    // Ornate Taisho Cape & Dress
+    g.fillStyle = INK;
+    g.beginPath(); g.moveTo(28, 22); g.lineTo(13, 49); g.lineTo(43, 49); g.closePath(); g.fill();
+    g.fillStyle = NAVY;
+    g.beginPath(); g.moveTo(28, 24); g.lineTo(16, 47); g.lineTo(40, 47); g.closePath(); g.fill();
+    // Crimson lapel & gold trim
+    g.fillStyle = CRIMSON;
+    g.beginPath(); g.moveTo(28, 25); g.lineTo(21, 39); g.lineTo(35, 39); g.closePath(); g.fill();
+    g.fillStyle = GOLD;
+    g.fillRect(18, 24, 5, 3); g.fillRect(33, 24, 5, 3); // epaulets
+    g.fillRect(20, 44, 16, 2);
+
+    // Face & Hair
+    g.fillStyle = INK;
+    g.beginPath(); g.arc(28, 17, 10, 0, Math.PI * 2); g.fill();
+    g.fillStyle = IVORY;
+    g.beginPath(); g.arc(28, 19, 7, 0, Math.PI * 2); g.fill();
+    // Crimson bangs
+    g.fillStyle = CRIMSON;
+    g.beginPath(); g.arc(28, 15, 8.5, Math.PI, Math.PI * 2); g.fill();
+    g.fillRect(21, 14, 14, 4);
+    // Expressive crimson eyes
+    g.fillStyle = CRIMSON_DARK;
+    g.fillRect(24, 19, 2.5, 3); g.fillRect(29.5, 19, 2.5, 3);
+    // Gold ribbon ties on drills
+    g.fillStyle = GOLD;
+    g.fillRect(16, 12, 4, 4); g.fillRect(36, 12, 4, 4);
+  });
+
+  // 3. ENEMY 1: Chochin Paper Lantern
+  SPRITES.lantern = makeSprite(28, 34, (g) => {
+    g.fillStyle = INK;
+    g.fillRect(10, 2, 8, 4);
+    g.beginPath(); g.ellipse(14, 16, 11, 11, 0, 0, Math.PI * 2); g.fill();
+    g.fillRect(10, 26, 8, 4);
+    // Warm crimson paper ribs
+    g.fillStyle = CRIMSON;
+    g.beginPath(); g.ellipse(14, 16, 9, 9.5, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#ff6b6b';
+    g.beginPath(); g.ellipse(14, 16, 5.5, 8, 0, 0, Math.PI * 2); g.fill();
+    // Ribs
+    g.strokeStyle = CRIMSON_DARK; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(5, 12); g.lineTo(23, 12); g.moveTo(5, 20); g.lineTo(23, 20); g.stroke();
+    // Gold caps & tassel
+    g.fillStyle = GOLD;
+    g.fillRect(11, 3, 6, 3); g.fillRect(11, 26, 6, 3);
+    g.fillRect(13, 29, 2, 4);
+    // Musical note crest
+    g.fillStyle = IVORY;
+    g.fillRect(13, 12, 2, 7); g.fillRect(11, 17, 4, 3); g.fillRect(15, 12, 3, 2);
+  });
+
+  // 4. ENEMY 2: Kagamine Twin Shrine Bell Drone
+  SPRITES.bell = makeSprite(30, 30, (g) => {
+    // Ribbon wings
+    g.fillStyle = INK;
+    g.beginPath(); g.moveTo(15, 10); g.lineTo(2, 4); g.lineTo(5, 15); g.closePath(); g.fill();
+    g.beginPath(); g.moveTo(15, 10); g.lineTo(28, 4); g.lineTo(25, 15); g.closePath(); g.fill();
+    g.fillStyle = IVORY;
+    g.beginPath(); g.moveTo(15, 10); g.lineTo(4, 6); g.lineTo(6, 13); g.closePath(); g.fill();
+    g.beginPath(); g.moveTo(15, 10); g.lineTo(26, 6); g.lineTo(24, 13); g.closePath(); g.fill();
+    // Golden bell body
+    g.fillStyle = INK;
+    g.beginPath(); g.arc(15, 16, 9, 0, Math.PI * 2); g.fill();
+    g.fillStyle = GOLD;
+    g.beginPath(); g.arc(15, 16, 7.2, 0, Math.PI * 2); g.fill();
+    g.fillStyle = IVORY;
+    g.fillRect(11, 11, 3, 3);
+    // Bell slit
+    g.fillStyle = INK;
+    g.fillRect(9, 17, 12, 2);
+    g.beginPath(); g.arc(15, 18, 2.2, 0, Math.PI * 2); g.fill();
+  });
+
+  // 5. ENEMY 3: Baguette Airship Turret (Teto's Signature Motif)
+  SPRITES.baguette = makeSprite(44, 24, (g) => {
+    g.fillStyle = INK;
+    g.beginPath(); g.ellipse(22, 12, 20, 9.5, 0, 0, Math.PI * 2); g.fill();
+    // Golden crust
+    g.fillStyle = '#d98a2b';
+    g.beginPath(); g.ellipse(22, 12, 18, 7.5, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#f5be62';
+    g.beginPath(); g.ellipse(22, 10, 15, 4.5, 0, 0, Math.PI * 2); g.fill();
+    // Diagonal bread score marks
+    g.strokeStyle = '#7a400f'; g.lineWidth = 2;
+    for (let x = 12; x <= 32; x += 6) {
+      g.beginPath(); g.moveTo(x - 2, 7); g.lineTo(x + 2, 14); g.stroke();
+    }
+    // Crimson ribbon band & brass nose
+    g.fillStyle = CRIMSON;
+    g.fillRect(19, 4, 6, 16);
+    g.fillStyle = GOLD;
+    g.fillRect(20, 10, 4, 4);
+  });
+
+  // 6. ENEMY 4: Sakura Folding Fan (Sensu)
+  SPRITES.fan = makeSprite(36, 26, (g) => {
+    g.fillStyle = INK;
+    g.beginPath(); g.moveTo(18, 23); g.arc(18, 23, 20, Math.PI * 1.12, Math.PI * 1.88); g.closePath(); g.fill();
+    g.fillStyle = SAKURA_LIGHT;
+    g.beginPath(); g.moveTo(18, 22); g.arc(18, 22, 17.5, Math.PI * 1.14, Math.PI * 1.86); g.closePath(); g.fill();
+    // Pink outer band
+    g.fillStyle = SAKURA;
+    g.beginPath(); g.moveTo(18, 22); g.arc(18, 22, 17.5, Math.PI * 1.14, Math.PI * 1.86);
+    g.arc(18, 22, 11, Math.PI * 1.86, Math.PI * 1.14, true); g.closePath(); g.fill();
+    // Gold ribs
+    g.strokeStyle = GOLD_DARK; g.lineWidth = 1;
+    for (let a = 1.22; a <= 1.78; a += 0.14) {
+      g.beginPath(); g.moveTo(18, 22); g.lineTo(18 + Math.cos(Math.PI * a) * 17, 22 + Math.sin(Math.PI * a) * 17); g.stroke();
+    }
+    // Crimson pivot
+    g.fillStyle = CRIMSON;
+    g.beginPath(); g.arc(18, 21, 3, 0, Math.PI * 2); g.fill();
+  });
+
+  // 7. ENEMY 5: Vintage Taisho Brass Gramophone
+  SPRITES.gramophone = makeSprite(34, 34, (g) => {
+    // Wooden base
+    g.fillStyle = INK; g.fillRect(6, 20, 22, 12);
+    g.fillStyle = '#6e3226'; g.fillRect(8, 22, 18, 8);
+    g.fillStyle = GOLD; g.fillRect(10, 24, 14, 2);
+    // Brass horn
+    g.fillStyle = INK;
+    g.beginPath(); g.moveTo(17, 22); g.lineTo(6, 6); g.lineTo(28, 6); g.closePath(); g.fill();
+    g.fillStyle = GOLD;
+    g.beginPath(); g.moveTo(17, 20); g.lineTo(9, 8); g.lineTo(25, 8); g.closePath(); g.fill();
+    g.fillStyle = '#4a1b2d';
+    g.beginPath(); g.ellipse(17, 8, 8, 3.5, 0, 0, Math.PI * 2); g.fill();
+    // Glowing cyan vocal core
+    g.fillStyle = CYAN;
+    g.beginPath(); g.arc(17, 8, 3, 0, Math.PI * 2); g.fill();
+  });
+
+  // --- BULLET SPRITES (High Readability: Dark Rim + Vivid Hue + Crisp White Core) ---
+  SPRITES.b_sakura = makeSprite(14, 14, (g) => {
+    g.fillStyle = '#5c1039';
+    g.beginPath(); g.moveTo(7, 1); g.quadraticCurveTo(13, 5, 10, 12); g.lineTo(7, 9.5); g.lineTo(4, 12); g.quadraticCurveTo(1, 5, 7, 1); g.fill();
+    g.fillStyle = SAKURA;
+    g.beginPath(); g.moveTo(7, 2.5); g.quadraticCurveTo(11.5, 5.5, 9.2, 10.5); g.lineTo(7, 8.5); g.lineTo(4.8, 10.5); g.quadraticCurveTo(2.5, 5.5, 7, 2.5); g.fill();
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.arc(7, 6, 2.2, 0, Math.PI * 2); g.fill();
+  });
+
+  SPRITES.b_baguette = makeSprite(20, 10, (g) => {
+    g.fillStyle = '#421d06';
+    g.beginPath(); g.ellipse(10, 5, 9, 4.5, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#f5b841';
+    g.beginPath(); g.ellipse(10, 5, 7.5, 3.2, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#fff9e6';
+    g.beginPath(); g.ellipse(10, 4.5, 4.5, 1.5, 0, 0, Math.PI * 2); g.fill();
+  });
+
+  SPRITES.b_ofuda = makeSprite(16, 10, (g) => {
+    g.fillStyle = '#2a0818';
+    g.beginPath(); g.moveTo(15, 5); g.lineTo(2, 1); g.lineTo(4, 5); g.lineTo(2, 9); g.closePath(); g.fill();
+    g.fillStyle = CRIMSON;
+    g.beginPath(); g.moveTo(13.5, 5); g.lineTo(3.5, 2.2); g.lineTo(5, 5); g.lineTo(3.5, 7.8); g.closePath(); g.fill();
+    g.fillStyle = '#ffffff';
+    g.fillRect(5.5, 4, 5.5, 2);
+  });
+
+  SPRITES.b_note = makeSprite(14, 14, (g) => {
+    g.fillStyle = '#181030';
+    g.beginPath(); g.arc(6, 9, 4.5, 0, Math.PI * 2); g.fill();
+    g.fillRect(8, 2, 3, 7); g.fillRect(8, 2, 5, 3);
+    g.fillStyle = GOLD;
+    g.beginPath(); g.arc(6, 9, 3.2, 0, Math.PI * 2); g.fill();
+    g.fillRect(8.5, 3, 1.8, 6); g.fillRect(8.5, 3, 4, 2);
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.arc(6, 9, 1.8, 0, Math.PI * 2); g.fill();
+  });
+
+  SPRITES.b_orb_crimson = makeSprite(14, 14, (g) => {
+    g.fillStyle = 'rgba(255, 46, 85, 0.35)';
+    g.beginPath(); g.arc(7, 7, 6.5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = CRIMSON;
+    g.beginPath(); g.arc(7, 7, 5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.arc(7, 7, 2.7, 0, Math.PI * 2); g.fill();
+  });
+
+  SPRITES.b_orb_cyan = makeSprite(14, 14, (g) => {
+    g.fillStyle = 'rgba(57, 240, 232, 0.35)';
+    g.beginPath(); g.arc(7, 7, 6.5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = CYAN;
+    g.beginPath(); g.arc(7, 7, 5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.arc(7, 7, 2.7, 0, Math.PI * 2); g.fill();
+  });
+
+  SPRITES.b_orb_gold = makeSprite(14, 14, (g) => {
+    g.fillStyle = 'rgba(255, 209, 102, 0.35)';
+    g.beginPath(); g.arc(7, 7, 6.5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = GOLD;
+    g.beginPath(); g.arc(7, 7, 5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.arc(7, 7, 2.7, 0, Math.PI * 2); g.fill();
+  });
+
+  SPRITES.b_ring = makeSprite(16, 16, (g) => {
+    g.strokeStyle = '#331224'; g.lineWidth = 4;
+    g.beginPath(); g.arc(8, 8, 5.5, 0, Math.PI * 2); g.stroke();
+    g.strokeStyle = GOLD; g.lineWidth = 2.2;
+    g.beginPath(); g.arc(8, 8, 5.5, 0, Math.PI * 2); g.stroke();
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.arc(8, 8, 2.2, 0, Math.PI * 2); g.fill();
+  });
+
+  SPRITES.b_laser = makeSprite(12, 12, (g) => {
+    g.fillStyle = 'rgba(255, 46, 85, 0.45)';
+    g.beginPath(); g.arc(6, 6, 5.8, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#ff5ca8';
+    g.beginPath(); g.arc(6, 6, 4.2, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.arc(6, 6, 2.4, 0, Math.PI * 2); g.fill();
+  });
+
+  // Player leek/note shots
+  SPRITES.p_shot = makeSprite(8, 18, (g) => {
+    g.fillStyle = 'rgba(57, 240, 232, 0.5)';
+    g.fillRect(1, 0, 6, 18);
+    g.fillStyle = '#ffffff';
+    g.fillRect(3, 2, 2, 14);
+  });
+}
+buildSprites();
+
+// Seed ambient drifting sakura petals deterministically
+for (let i = 0; i < 36; i++) {
+  bgPetals.push({
+    x: rng.range(0, W),
+    y: rng.range(0, H),
+    vy: rng.range(0.6, 1.7),
+    vx: rng.range(-0.6, -0.15),
+    size: rng.range(2.5, 5.2),
+    rot: rng.range(0, Math.PI * 2),
+    vrot: rng.range(-0.04, 0.04)
+  });
+}
+
+// --- HELPER SPAWNERS ---
+function spawnBullet(x, y, vx, vy, kind, r = 3.5, extra = {}) {
+  bullets.push({
+    x, y, vx, vy, kind, r,
+    age: 0, grazed: false,
+    ax: extra.ax || 0, ay: extra.ay || 0,
+    turn: extra.turn || 0,
+    pauseAt: extra.pauseAt || 0,
+    pauseDur: extra.pauseDur || 0,
+    boost: extra.boost || 1,
+    splitAt: extra.splitAt || 0,
+    splitType: extra.splitType || null,
+    slowWindow: extra.slowWindow || null
+  });
+}
+
+function spawnEnemy(type, x, y, hp, r, behavior, params = {}) {
+  entities.push({
+    type, x, y, hp, maxHp: hp, r,
+    age: 0, behavior, params, hitFlash: 0
+  });
+}
+
+function spawnParticles(x, y, color, count = 8, speed = 2.6) {
+  for (let i = 0; i < count; i++) {
+    const a = rng.range(0, Math.PI * 2);
+    const sp = rng.range(0.5, speed);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp,
+      life: rng.int(16, 34),
+      maxLife: 34,
+      color,
+      size: rng.range(2, 4.5)
+    });
+  }
+}
+
+function aimAngle(x1, y1, x2, y2) {
+  return Math.atan2(y2 - y1, x2 - x1);
+}
+
+function clearBulletsToSakura() {
+  for (let i = 0; i < bullets.length; i++) {
+    const b = bullets[i];
+    if (i % 2 === 0) spawnParticles(b.x, b.y, '#ff8cc6', 1, 1.8);
+  }
+  bullets = [];
+}
+
+// --- 10 DISTINCT STAGE WAVES (stageTime 0..9000 ticks = 2:30) ---
+function updateStageWaves() {
+  const t = stageTime;
+
+  // WAVE 1 (60..900): Lantern Procession — diagonal descending streams with aimed sakura triplets
+  if (t === 60) currentAttackName = "Wave 1: Lantern Procession";
+  if (t >= 60 && t < 840 && (t - 60) % 42 === 0) {
+    const idx = Math.floor((t - 60) / 42);
+    const leftSide = idx % 2 === 0;
+    spawnEnemy('lantern', leftSide ? 70 + (idx % 3) * 35 : W - 70 - (idx % 3) * 35, -20, 48, 14, 'lantern_diag', {
+      vx: leftSide ? 0.55 : -0.55, vy: 1.45, fireRate: 52
+    });
+  }
+
+  // WAVE 2 (900..1800): Twin Bell Chime — mirrored sine-wave swoopers with crisscross gold notes
+  if (t === 900) currentAttackName = "Wave 2: Twin Bell Chime";
+  if (t >= 920 && t < 1720 && (t - 920) % 80 === 0) {
+    const offset = ((t - 920) / 80) % 2 === 0 ? 0 : 1;
+    spawnEnemy('bell', -18, 90 + offset * 40, 68, 15, 'bell_sine', { dir: 1, baseY: 95 + offset * 40 });
+    spawnEnemy('bell', W + 18, 90 + offset * 40, 68, 15, 'bell_sine', { dir: -1, baseY: 95 + offset * 40 });
+  }
+
+  // WAVE 3 (1800..2700): Baguette Corridor — flank baguette airships constrain lanes while central lanterns fire aimed ofuda
+  if (t === 1800) {
+    currentAttackName = "Wave 3: Baguette Corridor";
+    spawnEnemy('baguette', 72, -25, 340, 20, 'baguette_wall', { targetY: 105, side: -1 });
+    spawnEnemy('baguette', W - 72, -25, 340, 20, 'baguette_wall', { targetY: 105, side: 1 });
+  }
+  if (t >= 1920 && t < 2620 && (t - 1920) % 65 === 0) {
+    const cx = rng.range(160, W - 160);
+    spawnEnemy('lantern', cx, -20, 56, 14, 'lantern_aim_ofuda', { vy: 1.35 });
+  }
+
+  // WAVE 4 (2700..3600): Folding Fan Blossom — V-formation fans unfurling overlapping sakura arcs
+  if (t === 2700) currentAttackName = "Wave 4: Folding Fan Blossom";
+  if (t === 2730 || t === 3060 || t === 3360) {
+    const xs = [95, 190, 290, 385];
+    for (let i = 0; i < xs.length; i++) {
+      const yGoal = 100 + Math.abs(i - 1.5) * 35;
+      spawnEnemy('fan', xs[i], -24, 125, 17, 'fan_hover', { targetY: yGoal, phaseOffset: i * 18 });
+    }
+  }
+
+  // WAVE 5 (3600..4500): Gramophone Resonance — triangle formation expanding sound rings + bell curtains
+  if (t === 3600) {
+    currentAttackName = "Wave 5: Gramophone Resonance";
+    spawnEnemy('gramophone', 240, -24, 320, 18, 'gramo_pulse', { targetY: 115, spinDir: 1 });
+    spawnEnemy('gramophone', 110, -24, 280, 18, 'gramo_pulse', { targetY: 165, spinDir: -1 });
+    spawnEnemy('gramophone', 370, -24, 280, 18, 'gramo_pulse', { targetY: 165, spinDir: -1 });
+  }
+  if (t >= 3750 && t < 4400 && (t - 3750) % 90 === 0) {
+    const side = ((t - 3750) / 90) % 2 === 0 ? 1 : -1;
+    spawnEnemy('bell', side > 0 ? -16 : W + 16, 70, 62, 15, 'bell_curtain', { dir: side });
+  }
+
+  // WAVE 6 (4500..5400): Crossfire Torii — horizontal lantern rush dropping vertical lanes + central baguette spiral
+  if (t === 4500) {
+    currentAttackName = "Wave 6: Crossfire Torii";
+    spawnEnemy('baguette', 240, -24, 460, 21, 'baguette_spiral', { targetY: 130 });
+  }
+  if (t >= 4540 && t < 5320 && (t - 4540) % 48 === 0) {
+    const k = Math.floor((t - 4540) / 48);
+    const dir = k % 2 === 0 ? 1 : -1;
+    spawnEnemy('lantern', dir > 0 ? -18 : W + 18, 65 + (k % 3) * 28, 52, 14, 'lantern_columns', { dir });
+  }
+
+  // WAVE 7 (5400..6300): Twin-Drill Vanguard — curving edge swoopers firing pause-and-boost orb rings
+  if (t === 5400) currentAttackName = "Wave 7: Twin-Drill Vanguard";
+  if (t >= 5430 && t < 6220 && (t - 5430) % 72 === 0) {
+    const idx = Math.floor((t - 5430) / 72);
+    const side = idx % 2 === 0 ? -1 : 1;
+    spawnEnemy(idx % 3 === 0 ? 'fan' : 'bell', side < 0 ? 60 : W - 60, -20, 95, 16, 'vanguard_swoop', { side });
+  }
+
+  // WAVE 8 (6300..7200): Harmonic Cage — pulsing diagonal lattice walls herding into a center diamond + aimed notes
+  if (t === 6300) {
+    currentAttackName = "Wave 8: Harmonic Cage";
+    spawnEnemy('gramophone', 95, -24, 380, 18, 'gramo_cage', { targetY: 110, side: -1 });
+    spawnEnemy('gramophone', W - 95, -24, 380, 18, 'gramo_cage', { targetY: 110, side: 1 });
+  }
+  if (t >= 6420 && t < 7120 && (t - 6420) % 70 === 0) {
+    spawnEnemy('lantern', rng.range(140, W - 140), -20, 60, 14, 'lantern_note3', { vy: 1.5 });
+  }
+
+  // WAVE 9 (7200..8100): Baguette Armada — 3 airships sweeping in figure-8 with staggered fan bursts and breathers
+  if (t === 7200) {
+    currentAttackName = "Wave 9: Baguette Armada";
+    for (let i = 0; i < 3; i++) {
+      spawnEnemy('baguette', 120 + i * 120, -28 - i * 24, 310, 20, 'baguette_fig8', {
+        centerX: 240, baseY: 120 + (i % 2) * 36, phase: i * 2.1
+      });
+    }
+  }
+
+  // WAVE 10 (8100..8940): Senbonzakura Finale — grand sakura storm + golden ring gates before Boss
+  if (t === 8100) {
+    currentAttackName = "Wave 10: Senbonzakura Finale";
+    spawnEnemy('gramophone', 140, -24, 340, 18, 'gramo_gate', { targetY: 110, side: -1 });
+    spawnEnemy('gramophone', 340, -24, 340, 18, 'gramo_gate', { targetY: 110, side: 1 });
+  }
+  if (t >= 8160 && t < 8820 && (t - 8160) % 110 === 0) {
+    const left = ((t - 8160) / 110) % 2 === 0;
+    spawnEnemy('fan', left ? 75 : W - 75, -20, 120, 17, 'fan_finale', { targetY: 155, side: left ? -1 : 1 });
+    spawnEnemy('fan', left ? 200 : W - 200, -20, 120, 17, 'fan_finale', { targetY: 95, side: left ? -1 : 1 });
+  }
+
+  // Clean retreat & stage clear into Boss Dialogue at 9000
+  if (t === 8940) {
+    for (const e of entities) {
+      spawnParticles(e.x, e.y, '#ff8cc6', 10, 3);
+    }
+    entities = [];
+    clearBulletsToSakura();
+    currentAttackName = "Warning: Crimson Chimera Approaching";
+    playSFX('chime');
+  }
+  if (t >= 9000 && !dialogueTriggered) {
+    dialogueTriggered = true;
+    dialogueState.active = true;
+    dialogueState.lineIndex = 0;
+    dialogueState.timer = 0;
+    boss.x = 240; boss.y = 115;
+    currentAttackName = "Dialogue: Beneath the Thousand Blossoms";
+  }
+}
+
+// --- ENEMY BEHAVIOR UPDATE ---
+function updateEnemies() {
+  for (let i = entities.length - 1; i >= 0; i--) {
+    const e = entities[i];
+    e.age++;
+    if (e.hitFlash > 0) e.hitFlash--;
+
+    if (e.behavior === 'lantern_diag') {
+      e.x += e.params.vx;
+      e.y += e.params.vy;
+      if (e.age % e.params.fireRate === 24 && e.y < 420) {
+        const a = aimAngle(e.x, e.y, player.x, player.y);
+        for (let k = -1; k <= 1; k++) {
+          spawnBullet(e.x, e.y, Math.cos(a + k * 0.22) * 2.5, Math.sin(a + k * 0.22) * 2.5, 'sakura', 3.5);
+        }
+      }
+    } else if (e.behavior === 'bell_sine') {
+      e.x += e.params.dir * 2.2;
+      e.y = e.params.baseY + Math.sin(e.age * 0.06) * 34;
+      if (e.age % 38 === 18) {
+        const base = Math.PI * 0.5 + e.params.dir * 0.3;
+        for (let k = -2; k <= 2; k++) {
+          const ang = base + k * 0.24;
+          spawnBullet(e.x, e.y, Math.cos(ang) * 2.35, Math.sin(ang) * 2.35, 'note', 3.5);
+        }
+      }
+    } else if (e.behavior === 'baguette_wall') {
+      if (e.y < e.params.targetY) e.y += 2.2;
+      e.x += Math.sin(e.age * 0.025) * 0.65 * e.params.side;
+      // Vertical lane-constraining ribbon with rhythmic breather gaps
+      if (e.age > 35 && e.age < 780) {
+        if (e.age % 12 === 0 && (e.age % 120) < 88) {
+          spawnBullet(e.x + e.params.side * -14, e.y + 8, 0, 3.1, 'laser', 3.5);
+          spawnBullet(e.x + e.params.side * 18, e.y + 8, 0, 3.1, 'laser', 3.5);
+        }
+        if (e.age % 75 === 0) {
+          const a = aimAngle(e.x, e.y, player.x, player.y);
+          for (let k = -1; k <= 1; k++) {
+            spawnBullet(e.x, e.y, Math.cos(a + k * 0.28) * 2.4, Math.sin(a + k * 0.28) * 2.4, 'baguette', 4);
+          }
+        }
+      } else if (e.age >= 780) {
+        e.y -= 2.5;
+      }
+    } else if (e.behavior === 'lantern_aim_ofuda') {
+      e.y += e.params.vy;
+      if (e.age === 35 || e.age === 78) {
+        const a = aimAngle(e.x, e.y, player.x, player.y);
+        for (let k = -1; k <= 1; k++) {
+          spawnBullet(e.x, e.y, Math.cos(a + k * 0.16) * 2.9, Math.sin(a + k * 0.16) * 2.9, 'ofuda', 3.2);
+        }
+      }
+    } else if (e.behavior === 'fan_hover') {
+      if (e.age < 45) e.y += (e.params.targetY - e.y) * 0.1;
+      else if (e.age > 240) e.y -= 2.4;
+      if (e.age >= 45 && e.age <= 220 && (e.age + e.params.phaseOffset) % 52 === 0) {
+        const base = aimAngle(e.x, e.y, player.x, player.y);
+        for (let k = -3; k <= 3; k++) {
+          const ang = base + k * 0.19;
+          const sp = 2.0 + Math.abs(k) * 0.14;
+          spawnBullet(e.x, e.y, Math.cos(ang) * sp, Math.sin(ang) * sp, 'sakura', 3.4);
+        }
+      }
+    } else if (e.behavior === 'gramo_pulse') {
+      if (e.age < 55) e.y += (e.params.targetY - e.y) * 0.08;
+      else if (e.age > 780) e.y -= 2.4;
+      if (e.age >= 60 && e.age <= 750 && e.age % 62 === 0) {
+        const rot = e.age * 0.03 * e.params.spinDir;
+        const count = 12;
+        for (let k = 0; k < count; k++) {
+          if (k % 6 === 0) continue; // deliberate readable angular safe windows
+          const ang = rot + (k / count) * Math.PI * 2;
+          spawnBullet(e.x, e.y, Math.cos(ang) * 2.15, Math.sin(ang) * 2.15, 'ring', 4);
+        }
+      }
+    } else if (e.behavior === 'bell_curtain') {
+      e.x += e.params.dir * 2.4;
+      if (e.age % 26 === 10) {
+        spawnBullet(e.x, e.y, e.params.dir * 0.3, 1.85, 'note', 3.4);
+      }
+    } else if (e.behavior === 'baguette_spiral') {
+      if (e.age < 50) e.y += (e.params.targetY - e.y) * 0.09;
+      else if (e.age > 780) e.y -= 2.5;
+      if (e.age >= 55 && e.age <= 750 && e.age % 18 === 0 && (e.age % 180) < 130) {
+        const base = e.age * 0.11;
+        for (let k = 0; k < 4; k++) {
+          const ang = base + k * (Math.PI / 2);
+          spawnBullet(e.x, e.y, Math.cos(ang) * 2.25, Math.sin(ang) * 2.25, 'baguette', 3.8);
+        }
+      }
+    } else if (e.behavior === 'lantern_columns') {
+      e.x += e.params.dir * 2.6;
+      if (e.age % 22 === 0) {
+        spawnBullet(e.x, e.y, 0, 2.35, 'sakura', 3.4);
+      }
+    } else if (e.behavior === 'vanguard_swoop') {
+      e.y += 1.9;
+      e.x += Math.sin(e.age * 0.05) * 2.2 * -e.params.side;
+      if (e.age === 44 || e.age === 104) {
+        const count = 10;
+        const offset = e.age * 0.07;
+        for (let k = 0; k < count; k++) {
+          const ang = offset + (k / count) * Math.PI * 2;
+          spawnBullet(e.x, e.y, Math.cos(ang) * 1.9, Math.sin(ang) * 1.9, 'orb_cyan', 3.6, {
+            pauseAt: 22, pauseDur: 20, boost: 1.45
+          });
+        }
+      }
+    } else if (e.behavior === 'gramo_cage') {
+      if (e.age < 55) e.y += (e.params.targetY - e.y) * 0.08;
+      else if (e.age > 780) e.y -= 2.5;
+      if (e.age >= 60 && e.age <= 750 && e.age % 16 === 0 && (e.age % 144) < 104) {
+        // Pulsing diagonal lattice walls herding smoothly toward center diamond
+        const ang1 = e.params.side < 0 ? 1.15 : Math.PI - 1.15;
+        const ang2 = e.params.side < 0 ? 1.52 : Math.PI - 1.52;
+        spawnBullet(e.x, e.y, Math.cos(ang1) * 2.75, Math.sin(ang1) * 2.75, 'laser', 3.4);
+        if (e.age % 32 === 0) {
+          spawnBullet(e.x, e.y, Math.cos(ang2) * 2.3, Math.sin(ang2) * 2.3, 'orb_gold', 3.6);
+        }
+      }
+    } else if (e.behavior === 'lantern_note3') {
+      e.y += e.params.vy;
+      if (e.age === 38 || e.age === 84) {
+        const a = aimAngle(e.x, e.y, player.x, player.y);
+        for (let k = -1; k <= 1; k++) {
+          spawnBullet(e.x, e.y, Math.cos(a + k * 0.25) * 2.45, Math.sin(a + k * 0.25) * 2.45, 'note', 3.4);
+        }
+      }
+    } else if (e.behavior === 'baguette_fig8') {
+      if (e.age < 55) e.y += (e.params.baseY - e.y) * 0.08;
+      else if (e.age > 790) e.y -= 2.6;
+      else {
+        const p = e.age * 0.025 + e.params.phase;
+        e.x = e.params.centerX + Math.sin(p) * 155;
+        e.y = e.params.baseY + Math.sin(p * 2) * 28;
+      }
+      if (e.age >= 65 && e.age <= 760 && (e.age % 150) < 95 && e.age % 24 === 0) {
+        const a = aimAngle(e.x, e.y, player.x, player.y);
+        for (let k = -2; k <= 2; k++) {
+          spawnBullet(e.x, e.y, Math.cos(a + k * 0.26) * 2.55, Math.sin(a + k * 0.26) * 2.55, k === 0 ? 'ofuda' : 'baguette', 3.6);
+        }
+      }
+    } else if (e.behavior === 'gramo_gate') {
+      if (e.age < 55) e.y += (e.params.targetY - e.y) * 0.08;
+      else if (e.age > 780) e.y -= 2.6;
+      if (e.age >= 60 && e.age <= 750 && e.age % 44 === 0) {
+        const base = e.age * 0.04 * e.params.side;
+        for (let k = 0; k < 10; k++) {
+          const ang = base + (k / 10) * Math.PI * 2;
+          spawnBullet(e.x, e.y, Math.cos(ang) * 2.2, Math.sin(ang) * 2.2, 'ring', 3.8);
+        }
+      }
+    } else if (e.behavior === 'fan_finale') {
+      if (e.age < 40) e.y += (e.params.targetY - e.y) * 0.1;
+      else if (e.age > 190) e.y -= 2.6;
+      if (e.age >= 42 && e.age <= 170 && e.age % 42 === 0) {
+        const a = aimAngle(e.x, e.y, player.x, player.y);
+        for (let k = -3; k <= 3; k++) {
+          const ang = a + k * 0.21;
+          spawnBullet(e.x, e.y, Math.cos(ang) * 2.35, Math.sin(ang) * 2.35, 'sakura', 3.4);
+        }
+      }
+    }
+
+    // Remove out-of-bounds enemies
+    if (e.x < -70 || e.x > W + 70 || e.y < -80 || e.y > H + 60) {
+      entities.splice(i, 1);
+    }
+  }
+}
+
+// --- BOSS PHASE SETUP & 6-ATTACK CHOREOGRAPHY ---
+function startBossPhase(phaseIdx) {
+  if (phaseIdx >= BOSS_PHASES.length) {
+    boss.active = false;
+    gameState = 'cleared';
+    clearBulletsToSakura();
+    spawnParticles(boss.x, boss.y, '#ffd166', 45, 5.0);
+    spawnParticles(boss.x, boss.y, '#ff8cc6', 45, 4.2);
+    currentAttackName = "Stage Cleared — Encore Complete!";
+    playSFX('victory');
+    return;
+  }
+  const def = BOSS_PHASES[phaseIdx];
+  boss.phase = phaseIdx;
+  boss.hp = def.hp;
+  boss.maxHp = def.hp;
+  boss.timer = def.duration;
+  bossPhaseMaxTimer = def.duration;
+  currentAttackName = (def.type === 'S' ? '[SPELL] ' : '[NONSPELL] ') + def.name;
+  bossTransitionTimer = 45;
+  bossTargetX = 240;
+  bossTargetY = 120;
+  clearBulletsToSakura();
+
+  if (def.type === 'S') {
+    spellBannerText = def.name;
+    spellBannerTimer = 110;
+    playSFX('spell');
+  } else if (phaseIdx > 0) {
+    playSFX('phaseClear');
+  }
+}
+
+function updateBoss() {
+  if (!boss.active) return;
+
+  if (bossTransitionTimer > 0) {
+    bossTransitionTimer--;
+    boss.x += (bossTargetX - boss.x) * 0.1;
+    boss.y += (bossTargetY - boss.y) * 0.1;
+    return;
+  }
+
+  boss.timer--;
+  const t = bossPhaseMaxTimer - boss.timer; // elapsed ticks in current phase
+  const p = boss.phase;
+
+  // --- PHASE 0: NONSPELL 1 — "Crimson Drill Overture" ---
+  // Repetitive high-density twin-drill spiral reversing direction every 120 ticks
+  if (p === 0) {
+    boss.x = 240 + Math.sin(t * 0.022) * 105;
+    boss.y = 115 + Math.cos(t * 0.044) * 18;
+    const dir = Math.floor(t / 120) % 2 === 0 ? 1 : -1;
+    if (t % 7 === 0) {
+      const base = t * 0.16 * dir;
+      for (let k = 0; k < 4; k++) {
+        const ang = base + k * (Math.PI / 2);
+        spawnBullet(boss.x - 16, boss.y + 4, Math.cos(ang) * 2.55, Math.sin(ang) * 2.55, 'orb_crimson', 3.6);
+        spawnBullet(boss.x + 16, boss.y + 4, Math.cos(-ang) * 2.55, Math.sin(-ang) * 2.55, 'ofuda', 3.3);
+      }
+    }
+    if (t % 68 === 34) {
+      const a = aimAngle(boss.x, boss.y, player.x, player.y);
+      for (let k = -2; k <= 2; k++) {
+        spawnBullet(boss.x, boss.y, Math.cos(a + k * 0.24) * 2.9, Math.sin(a + k * 0.24) * 2.9, 'orb_gold', 3.6);
+      }
+    }
+  }
+
+  // --- PHASE 1: SPELL 1 — Bread Sign "Baguette Symphony No. 31" ---
+  // 3-beat waltz (210-tick cycle):
+  //   Beat 1 (0..105): Sweeping curved baguette arcs
+  //   Beat 2 (105..160): Center pause + 2 interlocking wide sakura rings
+  //   Beat 3 (160..210): Breather! Gentle falling gold notes to reposition
+  else if (p === 1) {
+    const cycle = t % 210;
+    const cycleNum = Math.floor(t / 210);
+    const sweepDir = cycleNum % 2 === 0 ? 1 : -1;
+
+    if (cycle < 105) {
+      bossTargetX = 240 + sweepDir * Math.sin((cycle / 105) * Math.PI) * 145;
+      bossTargetY = 110 + Math.cos((cycle / 105) * Math.PI * 2) * 18;
+      boss.x += (bossTargetX - boss.x) * 0.1;
+      boss.y += (bossTargetY - boss.y) * 0.1;
+      if (cycle % 14 === 0) {
+        const base = Math.PI * 0.5 + sweepDir * ((cycle / 105) - 0.5) * 1.1;
+        for (let k = -2; k <= 2; k++) {
+          const ang = base + k * 0.34;
+          spawnBullet(boss.x, boss.y, Math.cos(ang) * 2.65, Math.sin(ang) * 2.65, 'baguette', 3.8, {
+            turn: sweepDir * 0.0085
+          });
+        }
+      }
+    } else if (cycle < 160) {
+      boss.x += (240 - boss.x) * 0.12;
+      boss.y += (120 - boss.y) * 0.12;
+      if (cycle === 116 || cycle === 142) {
+        playSFX('chime');
+        const count = 16;
+        const rot = cycle === 116 ? 0 : Math.PI / count;
+        for (let k = 0; k < count; k++) {
+          const ang = rot + (k / count) * Math.PI * 2;
+          spawnBullet(boss.x, boss.y, Math.cos(ang) * 2.15, Math.sin(ang) * 2.15, 'sakura', 3.5);
+        }
+      }
+    } else {
+      // Breather: slow decorative musical snow
+      if (cycle % 16 === 0) {
+        spawnBullet(rng.range(45, W - 45), -10, rng.range(-0.2, 0.2), 1.45, 'note', 3.3);
+      }
+    }
+  }
+
+  // --- PHASE 2: NONSPELL 2 — "UTAU Harmonics: Overdrive" ---
+  // Aimed 7-way ofuda fans layered with rotating 16-way orb rings for crisp streaming
+  else if (p === 2) {
+    boss.x = 240 + Math.sin(t * 0.018) * 120;
+    boss.y = 112;
+    if (t % 26 === 0) {
+      const count = 16;
+      const rot = t * 0.025;
+      for (let k = 0; k < count; k++) {
+        const ang = rot + (k / count) * Math.PI * 2;
+        spawnBullet(boss.x, boss.y, Math.cos(ang) * 2.35, Math.sin(ang) * 2.35, k % 2 === 0 ? 'orb_cyan' : 'orb_crimson', 3.5);
+      }
+    }
+    if (t % 52 === 26) {
+      const a = aimAngle(boss.x, boss.y, player.x, player.y);
+      for (let k = -3; k <= 3; k++) {
+        spawnBullet(boss.x, boss.y, Math.cos(a + k * 0.17) * 3.1, Math.sin(a + k * 0.17) * 3.1, 'ofuda', 3.2);
+      }
+    }
+  }
+
+  // --- PHASE 3: SPELL 2 — Sakura Sign "Thousand Petals of Taisho" ---
+  // Choreographed dance (240-tick cycle):
+  //   0..120: Twin orbiting phantom points weave counter-rotating sakura S-corridors
+  //   120..190: Tempo shift! Petals slow down on chime, then bloom outward cleanly
+  //   190..240: 50-tick breather while Teto glides to a new perch
+  else if (p === 3) {
+    const cycle = t % 240;
+    const cycleNum = Math.floor(t / 240);
+    const polarity = cycleNum % 2 === 0 ? 1 : -1;
+
+    bossTargetX = 240 + polarity * 75;
+    bossTargetY = 125;
+    boss.x += (bossTargetX - boss.x) * 0.06;
+    boss.y += (bossTargetY - boss.y) * 0.06;
+
+    if (cycle < 120) {
+      const orbitA = cycle * 0.055 * polarity;
+      const fx1 = boss.x + Math.cos(orbitA) * 85;
+      const fy1 = boss.y + Math.sin(orbitA) * 36;
+      const fx2 = boss.x - Math.cos(orbitA) * 85;
+      const fy2 = boss.y - Math.sin(orbitA) * 36;
+      if (cycle % 10 === 0) {
+        const count = 6;
+        for (let k = 0; k < count; k++) {
+          const ang1 = orbitA + (k / count) * Math.PI * 2;
+          const ang2 = -orbitA + (k / count) * Math.PI * 2;
+          spawnBullet(fx1, fy1, Math.cos(ang1) * 2.2, Math.sin(ang1) * 2.2, 'sakura', 3.4, {
+            slowWindow: { start: 120 - cycle, end: 155 - cycle, factor: 0.32 }
+          });
+          spawnBullet(fx2, fy2, Math.cos(ang2) * 2.2, Math.sin(ang2) * 2.2, 'orb_gold', 3.4, {
+            slowWindow: { start: 120 - cycle, end: 155 - cycle, factor: 0.32 }
+          });
+        }
+      }
+    } else if (cycle === 120) {
+      playSFX('chime');
+      // Crisp bloom of golden rings at tempo shift
+      for (let k = 0; k < 12; k++) {
+        const ang = (k / 12) * Math.PI * 2 + polarity * 0.15;
+        spawnBullet(boss.x, boss.y, Math.cos(ang) * 2.4, Math.sin(ang) * 2.4, 'ring', 4.0);
+      }
+    } else if (cycle === 160) {
+      // Single aimed note wave as tempo resumes
+      const a = aimAngle(boss.x, boss.y, player.x, player.y);
+      for (let k = -2; k <= 2; k++) {
+        spawnBullet(boss.x, boss.y, Math.cos(a + k * 0.25) * 2.75, Math.sin(a + k * 0.25) * 2.75, 'note', 3.4);
+      }
+    }
+    // 190..240: pure 50-tick breather!
+  }
+
+  // --- PHASE 4: NONSPELL 3 — "Chimera Tempo: 0401 BPM" ---
+  // Dense twin-helix note streams + crisp aimed crimson ofuda darts
+  else if (p === 4) {
+    boss.x = 240 + Math.sin(t * 0.032) * 115;
+    boss.y = 108 + Math.sin(t * 0.064) * 16;
+    if (t % 6 === 0) {
+      const a1 = t * 0.19;
+      const a2 = -t * 0.19 + Math.PI;
+      for (let k = 0; k < 3; k++) {
+        const off = k * ((Math.PI * 2) / 3);
+        spawnBullet(boss.x, boss.y, Math.cos(a1 + off) * 2.75, Math.sin(a1 + off) * 2.75, 'note', 3.4);
+        spawnBullet(boss.x, boss.y, Math.cos(a2 + off) * 2.4, Math.sin(a2 + off) * 2.4, 'orb_crimson', 3.4);
+      }
+    }
+    if (t % 45 === 22) {
+      const a = aimAngle(boss.x, boss.y, player.x, player.y);
+      for (let k = -1; k <= 1; k++) {
+        spawnBullet(boss.x, boss.y, Math.cos(a + k * 0.14) * 3.55, Math.sin(a + k * 0.14) * 3.55, 'ofuda', 3.1);
+      }
+    }
+  }
+
+  // --- PHASE 5: SPELL 3 (FINAL) — Encore "Teto Territory — Eternal Senbonzakura" ---
+  // Grand 3-movement dance (255-tick cycle):
+  //   Movement A (0..115): Sinusoidal edge laser-bead ribbons gently frame the arena while center fires 5-petal sakura mandalas
+  //   Movement B (115..200): Tempo shift chime! Mandala orbs pause & split into paired golden baguette + note spirals
+  //   Movement C (200..255): 55-tick grace breather with drifting petals while Teto glides to opposite flank
+  else if (p === 5) {
+    const cycle = t % 255;
+    const cycleNum = Math.floor(t / 255);
+    const dir = cycleNum % 2 === 0 ? 1 : -1;
+
+    if (cycle < 115) {
+      bossTargetX = 240 + Math.sin(cycle * 0.04) * 65 * dir;
+      bossTargetY = 120;
+      boss.x += (bossTargetX - boss.x) * 0.09;
+      boss.y += (bossTargetY - boss.y) * 0.09;
+
+      // Framing side ribbons (never traps player; leaves generous 320px central arena)
+      if (cycle % 10 === 0) {
+        const sway = Math.sin(cycle * 0.09) * 22;
+        spawnBullet(52 + sway, 40, 0, 3.25, 'laser', 3.3);
+        spawnBullet(W - 52 - sway, 40, 0, 3.25, 'laser', 3.3);
+      }
+      // Rotating 5-petal sakura mandala
+      if (cycle % 16 === 0) {
+        const base = cycle * 0.055 * dir;
+        for (let petal = 0; petal < 5; petal++) {
+          const pa = base + (petal / 5) * Math.PI * 2;
+          for (let s = -1; s <= 1; s++) {
+            const ang = pa + s * 0.11;
+            const sp = 2.45 - Math.abs(s) * 0.25;
+            spawnBullet(boss.x, boss.y, Math.cos(ang) * sp, Math.sin(ang) * sp, s === 0 ? 'orb_crimson' : 'sakura', 3.4);
+          }
+        }
+      }
+    } else if (cycle < 200) {
+      boss.x += (240 - boss.x) * 0.1;
+      boss.y += (115 - boss.y) * 0.1;
+      if (cycle === 120 || cycle === 158) {
+        playSFX('chime');
+        const count = 14;
+        const rot = cycle * 0.03 * dir;
+        for (let k = 0; k < count; k++) {
+          const ang = rot + (k / count) * Math.PI * 2;
+          spawnBullet(boss.x, boss.y, Math.cos(ang) * 2.0, Math.sin(ang) * 2.0, 'ring', 3.8, {
+            pauseAt: 22, pauseDur: 18, boost: 1.35,
+            splitAt: 40, splitType: k % 2 === 0 ? 'baguette' : 'note'
+          });
+        }
+      }
+    } else {
+      // Movement C: 55-tick breather — graceful sakura snowfall + Teto repositioning
+      bossTargetX = 240 - dir * 95;
+      bossTargetY = 125;
+      boss.x += (bossTargetX - boss.x) * 0.06;
+      boss.y += (bossTargetY - boss.y) * 0.06;
+      if (cycle % 18 === 0) {
+        spawnBullet(rng.range(70, W - 70), -10, dir * 0.25, 1.5, 'sakura', 3.3);
+      }
+    }
+  }
+
+  // Check Boss phase completion by HP or timer
+  if (boss.hp <= 0 || boss.timer <= 0) {
+    if (boss.hp <= 0) score += (BOSS_PHASES[p].type === 'S' ? 25000 : 12000);
+    spawnParticles(boss.x, boss.y, '#ffd166', 24, 4.2);
+    spawnParticles(boss.x, boss.y, '#ff2e55', 20, 3.6);
+    startBossPhase(p + 1);
+  }
+}
+
+// --- YOUR GAME LOGIC GOES HERE ---
+function update() {
+  if (isPaused || gameState !== 'playing' || dialogueState.active) {
+    if (dialogueState.active) {
+      dialogueState.timer++;
+      if (dialogueState.timer > 90) { // Advance dialogue every ~1.5 seconds
+        dialogueState.lineIndex++;
+        dialogueState.timer = 0;
+        if (dialogueState.lineIndex >= dialogueState.lines.length) {
+          dialogueState.active = false;
+          boss.active = true;
+          startBossPhase(0);
+        }
+      }
+    }
+    return;
+  }
+
+  currentTick++;
+  stageTime++;
+  updateBGM();
+
+  if (screenShake > 0) screenShake--;
+  if (spellBannerTimer > 0) spellBannerTimer--;
+
+  // Ambient drifting petals
+  for (const p of bgPetals) {
+    p.x += p.vx + Math.sin(currentTick * 0.02 + p.rot) * 0.25;
+    p.y += p.vy;
+    p.rot += p.vrot;
+    if (p.y > H + 10) { p.y = -10; p.x = rng.range(0, W); }
+    if (p.x < -10) p.x = W + 10;
+  }
+
+  // 1. Player Movement
+  const focused = !!keys['shift'];
+  const spd = focused ? player.focusSpeed : player.speed;
+  let mx = 0, my = 0;
+  if (keys['arrowleft'] || keys['a']) mx -= 1;
+  if (keys['arrowright'] || keys['d']) mx += 1;
+  if (keys['arrowup'] || keys['w']) my -= 1;
+  if (keys['arrowdown'] || keys['s']) my += 1;
+  if (mx !== 0 && my !== 0) { mx *= 0.7071; my *= 0.7071; }
+  player.x = Math.max(18, Math.min(W - 18, player.x + mx * spd));
+  player.y = Math.max(46, Math.min(H - 22, player.y + my * spd));
+  playerTilt += (mx * 0.18 - playerTilt) * 0.25;
+
+  if (player.invuln > 0) player.invuln--;
+
+  // 2. Player Shooting (3-way cyan leek-note stream; tightens when focused)
+  if (player.shootCooldown > 0) player.shootCooldown--;
+  if (keys['shoot'] && player.shootCooldown === 0) {
+    player.shootCooldown = 5;
+    const spread = focused ? 6 : 14;
+    const angSpread = focused ? 0.03 : 0.11;
+    playerBullets.push({ x: player.x, y: player.y - 14, vx: 0, vy: -12.5, r: 6, dmg: 10 });
+    playerBullets.push({ x: player.x - spread, y: player.y - 8, vx: -Math.sin(angSpread) * 12, vy: -Math.cos(angSpread) * 12, r: 5, dmg: 6 });
+    playerBullets.push({ x: player.x + spread, y: player.y - 8, vx: Math.sin(angSpread) * 12, vy: -Math.cos(angSpread) * 12, r: 5, dmg: 6 });
+    if (currentTick % 10 === 0) playSFX('shoot');
+  }
+
+  // 3. Stage Waves vs. Boss Logic
+  if (!boss.active && !dialogueTriggered) {
+    updateStageWaves();
+  } else if (boss.active) {
+    updateBoss();
+  }
+  updateEnemies();
+
+  // 4. Update Player Bullets & Hit Detection
+  for (let i = playerBullets.length - 1; i >= 0; i--) {
+    const pb = playerBullets[i];
+    pb.x += pb.vx;
+    pb.y += pb.vy;
+    if (pb.y < -20 || pb.x < -20 || pb.x > W + 20) {
+      playerBullets.splice(i, 1);
+      continue;
+    }
+
+    let hit = false;
+    // Check enemies
+    for (let j = entities.length - 1; j >= 0; j--) {
+      const e = entities[j];
+      if (circleCollide(pb, e)) {
+        e.hp -= pb.dmg;
+        e.hitFlash = 3;
+        score += 15;
+        hit = true;
+        if (e.hp <= 0) {
+          score += e.maxHp * 4;
+          spawnParticles(e.x, e.y, '#ff8cc6', 10, 3.0);
+          spawnParticles(e.x, e.y, '#ffd166', 6, 2.2);
+          playSFX('kill');
+          entities.splice(j, 1);
+        } else if (currentTick % 6 === 0) {
+          playSFX('hit');
+        }
+        break;
+      }
+    }
+    // Check boss
+    if (!hit && boss.active && bossTransitionTimer === 0 && circleCollide(pb, boss)) {
+      boss.hp -= pb.dmg;
+      score += 20;
+      hit = true;
+      if (currentTick % 6 === 0) playSFX('hit');
+    }
+
+    if (hit) {
+      spawnParticles(pb.x, pb.y, '#39f0e8', 2, 1.5);
+      playerBullets.splice(i, 1);
+    }
+  }
+
+  // 5. Update Enemy/Boss Bullets, Graze & Player Collision
+  const grazeProxy = { x: player.x, y: player.y, r: 16 };
+  const playerHitProxy = { x: player.x, y: player.y, r: player.hitbox };
+
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.age++;
+
+    // Tempo pause/boost behavior
+    let speedMult = 1;
+    if (b.pauseAt > 0 && b.age >= b.pauseAt && b.age < b.pauseAt + b.pauseDur) {
+      speedMult = 0.08;
+    } else if (b.pauseAt > 0 && b.age === b.pauseAt + b.pauseDur) {
+      b.vx *= b.boost;
+      b.vy *= b.boost;
+    }
+    // Tempo slow window (Spell 2)
+    if (b.slowWindow && b.age >= b.slowWindow.start && b.age <= b.slowWindow.end) {
+      speedMult = b.slowWindow.factor;
+    }
+
+    // Gentle turning curve (Spell 1 baguettes)
+    if (b.turn !== 0) {
+      const c = Math.cos(b.turn), s = Math.sin(b.turn);
+      const nvx = b.vx * c - b.vy * s;
+      const nvy = b.vx * s + b.vy * c;
+      b.vx = nvx; b.vy = nvy;
+    }
+
+    // Split into paired baguette/note wave (Spell 3)
+    if (b.splitAt > 0 && b.age === b.splitAt) {
+      const ang = Math.atan2(b.vy, b.vx);
+      const sp = Math.hypot(b.vx, b.vy) * 0.92;
+      spawnBullet(b.x, b.y, Math.cos(ang + 0.32) * sp, Math.sin(ang + 0.32) * sp, b.splitType, 3.4);
+      spawnBullet(b.x, b.y, Math.cos(ang - 0.32) * sp, Math.sin(ang - 0.32) * sp, b.splitType, 3.4);
+      bullets.splice(i, 1);
+      continue;
+    }
+
+    b.vx += b.ax;
+    b.vy += b.ay;
+    b.x += b.vx * speedMult;
+    b.y += b.vy * speedMult;
+
+    if (b.x < -30 || b.x > W + 30 || b.y < -30 || b.y > H + 30) {
+      bullets.splice(i, 1);
+      continue;
+    }
+
+    // Graze check
+    if (!b.grazed && player.invuln === 0 && circleCollide(b, grazeProxy)) {
+      b.grazed = true;
+      graze++;
+      score += 100;
+      spawnParticles(player.x, player.y, '#39f0e8', 2, 2.2);
+      playSFX('graze');
+    }
+
+    // Player hit check
+    if (player.invuln === 0 && circleCollide(b, playerHitProxy)) {
+      player.lives--;
+      player.invuln = 150;
+      screenShake = 16;
+      playSFX('playerHit');
+      spawnParticles(player.x, player.y, '#39f0e8', 22, 4.5);
+      // Local bullet clear around player for fair recovery
+      bullets = bullets.filter(ob => Math.hypot(ob.x - player.x, ob.y - player.y) > 135);
+      if (player.lives <= 0) {
+        gameState = 'gameover';
+        currentAttackName = "GAME OVER";
+      }
+      break;
+    }
+  }
+
+  // 6. Update Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.x += pt.vx;
+    pt.y += pt.vy;
+    pt.vx *= 0.96;
+    pt.vy *= 0.96;
+    pt.life--;
+    if (pt.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// --- RENDERING ---
+function renderBackground() {
+  // Deep Taisho-Roman twilight sky gradient
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  if (boss.active && BOSS_PHASES[boss.phase] && BOSS_PHASES[boss.phase].type === 'S') {
+    grad.addColorStop(0, '#2a0924');
+    grad.addColorStop(0.55, '#190b28');
+    grad.addColorStop(1, '#0c081a');
+  } else {
+    grad.addColorStop(0, '#100a24');
+    grad.addColorStop(0.6, '#1d1136');
+    grad.addColorStop(1, '#0d091c');
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Giant Taisho full moon
+  const moonY = 145 + Math.sin(currentTick * 0.004) * 6;
+  ctx.fillStyle = 'rgba(255, 224, 150, 0.08)';
+  ctx.beginPath(); ctx.arc(240, moonY, 108, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255, 238, 195, 0.18)';
+  ctx.beginPath(); ctx.arc(240, moonY, 74, 0, Math.PI * 2); ctx.fill();
+
+  // Scrolling vermilion Torii gate silhouettes & wooden bridge railings
+  const scroll = (currentTick * 1.4) % 160;
+  ctx.strokeStyle = 'rgba(255, 62, 108, 0.15)';
+  ctx.lineWidth = 3;
+  // Side bridge rails
+  ctx.beginPath();
+  ctx.moveTo(26, 0); ctx.lineTo(26, H);
+  ctx.moveTo(W - 26, 0); ctx.lineTo(W - 26, H);
+  ctx.stroke();
+
+  for (let y = scroll - 160; y < H + 40; y += 160) {
+    // Stylized Torii crossbar
+    ctx.fillStyle = 'rgba(180, 32, 68, 0.16)';
+    ctx.fillRect(20, y, W - 40, 8);
+    ctx.fillRect(36, y + 14, W - 72, 4);
+    // Lantern posts
+    ctx.fillStyle = 'rgba(255, 209, 102, 0.22)';
+    ctx.beginPath(); ctx.arc(26, y + 4, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(W - 26, y + 4, 4, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Drifting ambient sakura petals
+  ctx.fillStyle = 'rgba(255, 160, 210, 0.38)';
+  for (const p of bgPetals) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, p.size, p.size * 0.55, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function renderBossMagicCircle() {
+  if (!boss.active) return;
+  const isSpell = BOSS_PHASES[boss.phase] && BOSS_PHASES[boss.phase].type === 'S';
+  ctx.save();
+  ctx.translate(boss.x, boss.y);
+  ctx.rotate(currentTick * (isSpell ? 0.025 : 0.012));
+  ctx.strokeStyle = isSpell ? 'rgba(255, 110, 180, 0.45)' : 'rgba(255, 209, 102, 0.28)';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 0, 44, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 34, 0, Math.PI * 2); ctx.stroke();
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * 34, Math.sin(a) * 34);
+    ctx.lineTo(Math.cos(a + Math.PI / 3) * 44, Math.sin(a + Math.PI / 3) * 44);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderHUD() {
+  // Top translucent bar
+  ctx.fillStyle = 'rgba(12, 7, 24, 0.78)';
+  ctx.fillRect(0, 0, W, 42);
+  ctx.fillStyle = 'rgba(255, 140, 198, 0.35)';
+  ctx.fillRect(0, 42, W, 1.5);
+
+  // Lives (Cyan Miku hearts)
+  ctx.font = 'bold 12px Courier New';
+  ctx.fillStyle = '#ffd4ec';
+  ctx.textAlign = 'left';
+  ctx.fillText('LIVES:', 10, 16);
+  for (let i = 0; i < Math.max(0, player.lives); i++) {
+    ctx.fillStyle = '#39f0e8';
+    ctx.fillRect(58 + i * 16, 7, 10, 10);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(60 + i * 16, 9, 3, 3);
+  }
+
+  // Score & Graze
+  ctx.fillStyle = '#fff6e8';
+  ctx.textAlign = 'center';
+  ctx.fillText(`SCORE ${String(score).padStart(7, '0')}  GRZ ${graze}`, W / 2, 16);
+
+  // Stage Timer (MM:SS)
+  const totalSec = Math.floor(stageTime / TICK_RATE);
+  const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+  const ss = String(totalSec % 60).padStart(2, '0');
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText(`${mm}:${ss}${isMuted ? ' [MUTE]' : ''}`, W - 10, 16);
+
+  // Current Attack Name
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 11px Courier New';
+  ctx.fillStyle = boss.active && BOSS_PHASES[boss.phase] && BOSS_PHASES[boss.phase].type === 'S' ? '#ff8cc6' : '#8bf5f0';
+  ctx.fillText(currentAttackName, 10, 34);
+
+  // Boss HUD: HP Bar, Phase Pips, and Spell Card Countdown (only when in boss)
+  if (boss.active) {
+    const barX = 14, barY = 50, barW = W - 78, barH = 10;
+    const ratio = Math.max(0, boss.hp / Math.max(1, boss.maxHp));
+    const isSpell = BOSS_PHASES[boss.phase].type === 'S';
+
+    ctx.fillStyle = 'rgba(15, 8, 28, 0.82)';
+    ctx.fillRect(barX - 2, barY - 2, barW + 4, barH + 4);
+    ctx.fillStyle = isSpell ? '#ff2e55' : '#ffd166';
+    ctx.fillRect(barX, barY, barW * ratio, barH);
+    ctx.strokeStyle = '#fff6e8';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(barX, barY, barW, barH);
+
+    // Boss Name & Remaining Phase Pips
+    ctx.font = 'bold 11px Courier New';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff6e8';
+    ctx.fillText(`KASANE TETO  P${boss.phase + 1}/6`, barX, barY + 23);
+    for (let i = 0; i < BOSS_PHASES.length; i++) {
+      const pipX = barX + 142 + i * 14;
+      const done = i < boss.phase;
+      const cur = i === boss.phase;
+      ctx.fillStyle = done ? '#3d2a4d' : (BOSS_PHASES[i].type === 'S' ? '#ff2e55' : '#ffd166');
+      ctx.fillRect(pipX, barY + 14, 9, 9);
+      if (cur) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeRect(pipX - 1, barY + 13, 11, 11);
+      }
+    }
+
+    // Spell Card / Phase Countdown Timer
+    const secLeft = Math.ceil(boss.timer / TICK_RATE);
+    ctx.textAlign = 'right';
+    ctx.font = 'bold 18px Courier New';
+    ctx.fillStyle = secLeft <= 5 ? '#ff2e55' : '#ffd166';
+    ctx.fillText(String(secLeft).padStart(2, '0'), W - 14, barY + 13);
+  }
+
+  // Spell Card Declaration Banner
+  if (spellBannerTimer > 0) {
+    const alpha = Math.min(1, spellBannerTimer / 25);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'rgba(28, 8, 36, 0.85)';
+    ctx.fillRect(0, 86, W, 34);
+    ctx.fillStyle = '#ff2e55';
+    ctx.fillRect(0, 86, W, 2);
+    ctx.fillRect(0, 118, W, 2);
+    ctx.font = 'bold 13px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText(`✦ SPELL CARD: ${spellBannerText} ✦`, W / 2, 107);
+    ctx.restore();
+  }
+}
+
+function renderDialogue() {
+  const line = dialogueState.lines[dialogueState.lineIndex];
+  if (!line) return;
+
+  // Semi-transparent overlay box at bottom
+  ctx.fillStyle = 'rgba(10, 6, 22, 0.86)';
+  ctx.fillRect(18, H - 156, W - 36, 134);
+  ctx.strokeStyle = line.speaker === 'Miku' ? '#39f0e8' : '#ff2e55';
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(18, H - 156, W - 36, 134);
+
+  // Speaker badge & portrait icon
+  const isMiku = line.speaker === 'Miku';
+  const badgeX = isMiku ? 28 : W - 148;
+  ctx.fillStyle = isMiku ? '#134e5e' : '#6e102a';
+  ctx.fillRect(badgeX, H - 180, 120, 24);
+  ctx.strokeStyle = isMiku ? '#39f0e8' : '#ff2e55';
+  ctx.strokeRect(badgeX, H - 180, 120, 24);
+  ctx.font = 'bold 13px Courier New';
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.fillText(isMiku ? 'HATSUNE MIKU' : 'KASANE TETO', badgeX + 60, H - 164);
+
+  // Portrait sprite scaled 1.5x inside dialogue box
+  ctx.save();
+  if (isMiku) {
+    ctx.drawImage(SPRITES.miku, 30, H - 140, 54, 60);
+  } else {
+    ctx.drawImage(SPRITES.teto, W - 98, H - 142, 72, 72);
+  }
+  ctx.restore();
+
+  // Wrapped text
+  ctx.font = '13px Courier New';
+  ctx.fillStyle = '#fff6e8';
+  ctx.textAlign = 'left';
+  const textX = isMiku ? 96 : 32;
+  const maxW = W - 134;
+  const words = line.text.split(' ');
+  let curLine = '', ly = H - 126;
+  for (const w of words) {
+    const test = curLine ? curLine + ' ' + w : w;
+    if (ctx.measureText(test).width > maxW) {
+      ctx.fillText(curLine, textX, ly);
+      curLine = w;
+      ly += 19;
+    } else {
+      curLine = test;
+    }
+  }
+  if (curLine) ctx.fillText(curLine, textX, ly);
+
+  // Line counter & hint
+  ctx.font = '10px Courier New';
+  ctx.fillStyle = '#ffd166';
+  ctx.textAlign = 'right';
+  ctx.fillText(`${dialogueState.lineIndex + 1}/${dialogueState.lines.length}  [Z/Space or Auto]`, W - 28, H - 30);
+}
+
+function renderOverlay(title, subtitle, accentColor) {
+  ctx.fillStyle = 'rgba(8, 4, 18, 0.82)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(42, 210, W - 84, 210);
+
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 30px Courier New';
+  ctx.fillStyle = accentColor;
+  ctx.fillText(title, W / 2, 265);
+
+  ctx.font = '14px Courier New';
+  ctx.fillStyle = '#fff6e8';
+  ctx.fillText(subtitle, W / 2, 302);
+  ctx.fillText(`FINAL SCORE: ${score}`, W / 2, 336);
+  ctx.fillText(`GRAZE: ${graze}   LIVES LEFT: ${Math.max(0, player.lives)}`, W / 2, 360);
+
+  ctx.font = 'bold 13px Courier New';
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText('Press F5 or refresh the page to play again.', W / 2, 398);
+}
+
+function render() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  ctx.save();
+  if (screenShake > 0) {
+    const sx = ((currentTick * 7) % 9) - 4;
+    const sy = ((currentTick * 11) % 9) - 4;
+    ctx.translate(sx, sy);
+  }
+
+  renderBackground();
+  renderBossMagicCircle();
+
+  // Render Player Bullets
+  for (const pb of playerBullets) {
+    ctx.drawImage(SPRITES.p_shot, pb.x - 4, pb.y - 9);
+  }
+
+  // Render Enemies
+  for (const e of entities) {
+    const spr = SPRITES[e.type];
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    if (e.hitFlash > 0) ctx.filter = 'brightness(2.2)';
+    ctx.drawImage(spr, -spr.width / 2, -spr.height / 2);
+    ctx.restore();
+  }
+
+  // Render Boss (during dialogue or fight)
+  if (boss.active || dialogueState.active) {
+    const bob = Math.sin(currentTick * 0.08) * 3;
+    ctx.drawImage(SPRITES.teto, boss.x - SPRITES.teto.width / 2, boss.y - SPRITES.teto.height / 2 + bob);
+  }
+
+  // Render Player (Hatsune Miku)
+  if (player.invuln === 0 || Math.floor(player.invuln / 4) % 2 === 0) {
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.rotate(playerTilt);
+    ctx.drawImage(SPRITES.miku, -SPRITES.miku.width / 2, -SPRITES.miku.height / 2);
+    ctx.restore();
+
+    // Focus hitbox & rotating cyan ring when holding Shift
+    if (keys['shift']) {
+      ctx.save();
+      ctx.translate(player.x, player.y);
+      ctx.rotate(-currentTick * 0.09);
+      ctx.strokeStyle = 'rgba(57, 240, 232, 0.75)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(0, 0, 14, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = '#39f0e8';
+      ctx.beginPath(); ctx.arc(player.x, player.y, player.hitbox + 2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(player.x, player.y, player.hitbox, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // Render Enemy/Boss Bullets
+  for (const b of bullets) {
+    let spr = SPRITES.b_orb_crimson;
+    if (b.kind === 'sakura') spr = SPRITES.b_sakura;
+    else if (b.kind === 'baguette') spr = SPRITES.b_baguette;
+    else if (b.kind === 'ofuda') spr = SPRITES.b_ofuda;
+    else if (b.kind === 'note') spr = SPRITES.b_note;
+    else if (b.kind === 'orb_cyan') spr = SPRITES.b_orb_cyan;
+    else if (b.kind === 'orb_gold') spr = SPRITES.b_orb_gold;
+    else if (b.kind === 'ring') spr = SPRITES.b_ring;
+    else if (b.kind === 'laser') spr = SPRITES.b_laser;
+
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    if (b.kind === 'ofuda' || b.kind === 'sakura') {
+      ctx.rotate(Math.atan2(b.vy, b.vx));
+    } else if (b.kind === 'baguette') {
+      ctx.rotate(b.age * 0.16);
+    }
+    ctx.drawImage(spr, -spr.width / 2, -spr.height / 2);
+    ctx.restore();
+  }
+
+  // Render Particles
+  for (const pt of particles) {
+    ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+    ctx.fillStyle = pt.color;
+    ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+
+  renderHUD();
+
+  if (dialogueState.active) {
+    renderDialogue();
+  } else if (isPaused && gameState === 'playing') {
+    ctx.fillStyle = 'rgba(8, 4, 18, 0.7)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 28px Courier New';
+    ctx.fillStyle = '#39f0e8';
+    ctx.fillText('PAUSED', W / 2, H / 2 - 10);
+    ctx.font = '13px Courier New';
+    ctx.fillStyle = '#fff6e8';
+    ctx.fillText('Press P to Resume  |  M to Mute', W / 2, H / 2 + 22);
+  } else if (gameState === 'gameover') {
+    renderOverlay('GAME OVER', 'The cherry blossoms fade beneath the moon...', '#ff2e55');
+  } else if (gameState === 'cleared') {
+    renderOverlay('STAGE CLEARED', 'Miku wins the Senbonzakura Encore!', '#39f0e8');
+  }
+}
+
+// --- CORE LOOP (DO NOT MODIFY) ---
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const delta = timestamp - lastTime;
+  lastTime = timestamp;
+  accumulator += delta;
+
+  while (accumulator >= TICK_MS) {
+    update();
+    accumulator -= TICK_MS;
+  }
+
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

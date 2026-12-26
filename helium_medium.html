@@ -1,0 +1,2498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Danmaku Benchmark — Senbonzakura Opera</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: radial-gradient(circle at 50% 40%, #241226 0%, #0d0712 65%, #050208 100%);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    overflow: hidden;
+    font-family: 'Georgia', 'Times New Roman', serif;
+  }
+  .frame {
+    position: relative;
+    padding: 10px;
+    background: linear-gradient(145deg, #5e2028 0%, #2c0f16 50%, #4b1a22 100%);
+    border: 2px solid #e0b35c;
+    border-radius: 6px;
+    box-shadow: 0 0 40px rgba(217, 56, 72, 0.28), 0 0 80px rgba(57, 197, 187, 0.14), inset 0 0 12px rgba(244, 193, 93, 0.25);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
+  canvas {
+    display: block;
+    width: min(480px, calc((100vh - 36px) * 0.75), calc(100vw - 36px));
+    height: auto;
+    aspect-ratio: 3 / 4;
+    background: #140b1d;
+    border: 1px solid rgba(244, 193, 93, 0.55);
+    box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.65);
+  }
+</style>
+</head>
+<body>
+<div class="frame">
+  <canvas id="game" width="480" height="640"></canvas>
+</div>
+<script>
+// --- HEADER COMMENT ---
+// Title: Senbonzakura Opera — Stage 4: Imperial Sakura Promenade
+// Theme: Vocal Synth (Hatsune Miku vs. Kasane Teto) in a Taisho-era Senbonzakura setting
+// Seed: 42 (All randomness exclusively uses the seeded Mulberry32 PRNG instance `rng`)
+// Controls: Arrows/WASD (Move), Z/Space (Shoot / Advance Dialogue), Shift (Focus/Slow + Hitbox),
+//           X (Sakura Bomb), P (Pause), M (Mute Audio), R (Restart Stage on End/Pause)
+// Stage Structure & 5-Minute (17,400 tick @ 60 TPS) Timeline:
+//   - Stage Waves (ticks 0..7800, 130s): 10 distinct enemy waves ramping to Stage-4 intensity
+//       W1 (0-720): Lantern Procession | W2 (720-1440): Paper Crane Formation
+//       W3 (1440-2160): Metronome Gates | W4 (2160-2940): Taiko Pulse Corridor
+//       W5 (2940-3780): Spiral Gramophone | W6 (3780-4560): Torii Crossfire
+//       W7 (4560-5400): Clockwork Scythe | W8 (5400-6240): Chimera Rehearsal
+//       W9 (6240-7020): Petal Storm Crescendo | W10 (7020-7800): Grand Procession Finale
+//   - Dialogue (excluded from stageTime, paused): 10 lines of Miku vs. Teto banter
+//   - Boss Fight (nominal ticks 7800..17400, 160s) — 6 phases in exact NS, S, NS, S, NS, S order:
+//       P0 NS1 (1320t / 22s): "Red Drill Overture"
+//       P1 S1  (1680t / 28s): "Chimera Sign: Thousand Sakura Waltz"
+//       P2 NS2 (1380t / 23s): "Brass Baton Tempo"
+//       P3 S2  (1740t / 29s): "Encore Sign: Inverted Gramophone"
+//       P4 NS3 (1440t / 24s): "Crimson Lantern Finale"
+//       P5 S3  (2040t / 34s): "Vocal Synth: Senbonzakura Baguette Opera"
+
+// --- DETERMINISM & CORE ---
+const SEED = 42;
+class PRNG {
+  constructor(seed) { this.state = seed; }
+  next() {
+    this.state = (this.state + 0x6D2B79F5) | 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  range(min, max) { return min + this.next() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+const rng = new PRNG(SEED);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width;
+const H = canvas.height;
+const TICK_RATE = 60;
+const TICK_MS = 1000 / TICK_RATE;
+let lastTime = 0, accumulator = 0, currentTick = 0, isPaused = false;
+
+// --- INPUT ---
+const keys = {};
+let dialogueAdvanceLatch = false;
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  keys[k] = true;
+  if (k === 'p' && !e.repeat) isPaused = !isPaused;
+  if (k === 'm' && !e.repeat) toggleMute();
+  if (k === 'r' && !e.repeat && (gameState === 'gameover' || gameState === 'cleared' || isPaused)) resetGame();
+  if (k === 'z' || e.key === ' ') {
+    keys['shoot'] = true;
+    if (!e.repeat && dialogueState.active) dialogueAdvanceLatch = true;
+  }
+  if (k === 'x' && !e.repeat) keys['bombPress'] = true;
+  if (k === 'shift') keys['shift'] = true;
+});
+window.addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = false;
+  if (k === 'z' || e.key === ' ') keys['shoot'] = false;
+  if (k === 'shift') keys['shift'] = false;
+});
+
+// --- CONSTANTS & PALETTE ---
+const TWO_PI = Math.PI * 2;
+const STAGE_END_TICK = 7800; // 130 seconds
+const BOSS_NOMINAL_TICKS = 9600; // 160 seconds
+const TOTAL_NOMINAL_TICKS = STAGE_END_TICK + BOSS_NOMINAL_TICKS; // 17,400 ticks
+
+const PAL = {
+  ink: '#1b0c18',
+  skyTop: '#160b21',
+  skyMid: '#2a122e',
+  skyBot: '#461a34',
+  vermilion: '#c9343b',
+  crimson: '#e64256',
+  gold: '#f2c15d',
+  goldDim: '#a67b34',
+  cream: '#fff2d8',
+  sakura: '#ff9ec0',
+  sakuraPale: '#ffd6e6',
+  miku: '#39c5bb',
+  mikuGlow: '#8ef5ee',
+  mikuDark: '#1b6f6a',
+  teto: '#d93848',
+  tetoLight: '#ff7383',
+  indigo: '#6f7bff',
+  violet: '#b870ff',
+  amber: '#ffaa44'
+};
+
+// --- GAME STATE ---
+let gameState = 'playing'; // 'playing' | 'gameover' | 'cleared'
+let entities = [];
+let bullets = [];
+let playerBullets = [];
+let particles = [];
+let floatTexts = [];
+let bgPetals = [];
+let toriiGates = [];
+let bgLanterns = [];
+let score = 0;
+let graze = 0;
+let bombs = 3;
+let bombTimer = 0;
+let bombX = 240;
+let bombY = 550;
+let shakeTimer = 0;
+let shakeAmp = 0;
+let flashAlpha = 0;
+let flashColor = '#ffffff';
+let bannerText = 'STAGE 4: Imperial Sakura Promenade';
+let bannerSub = '千本桜歌劇 — Hatsune Miku vs. Kasane Teto';
+let bannerTimer = 210;
+let dialogueTriggered = false;
+let spellCardBanner = { timer: 0, text: '', type: 'spell' };
+let magicCircleAlpha = 0;
+let magicCircleAngle = 0;
+let magicCircleDir = 1;
+let player = {
+  x: 240, y: 550, r: 3, hitbox: 2.5,
+  speed: 4.5, focusSpeed: 2.0,
+  lives: 4, invuln: 0, shootCooldown: 0,
+  tilt: 0, focusBlend: 0, trailTimer: 0
+};
+let boss = {
+  x: 240, y: -60, r: 24,
+  hp: 0, maxHp: 0, phase: 0, timer: 0,
+  phaseDuration: 0, active: false, entering: false,
+  targetX: 240, targetY: 120, hitFlash: 0,
+  isSpell: false, transitionTimer: 0, name: '',
+  breathFlash: 0, spinAngle: 0
+};
+let stageTime = 0; // in ticks (excludes dialogue & pause)
+let currentAttackName = 'Wave 1: Lantern Procession';
+let dialogueState = { active: false, lineIndex: 0, timer: 0, lines: [] };
+
+// --- WAVE DEFINITIONS (10 DISTINCT WAVES, 0..7800 ticks) ---
+const WAVES = [
+  { start: 0,    end: 720,  name: 'Wave 1: Lantern Procession' },
+  { start: 720,  end: 1440, name: 'Wave 2: Paper Crane Formation' },
+  { start: 1440, end: 2160, name: 'Wave 3: Metronome Gates' },
+  { start: 2160, end: 2940, name: 'Wave 4: Taiko Pulse Corridor' },
+  { start: 2940, end: 3780, name: 'Wave 5: Spiral Gramophone' },
+  { start: 3780, end: 4560, name: 'Wave 6: Torii Crossfire' },
+  { start: 4560, end: 5400, name: 'Wave 7: Clockwork Scythe' },
+  { start: 5400, end: 6240, name: 'Wave 8: Chimera Rehearsal' },
+  { start: 6240, end: 7020, name: 'Wave 9: Petal Storm Crescendo' },
+  { start: 7020, end: 7800, name: 'Wave 10: Grand Procession Finale' }
+];
+
+// --- DIALOGUE LINES (10 lines, Miku vs. Teto) ---
+const DIALOGUE_LINES = [
+  { speaker: 'Miku', side: 'left',  mood: 'calm',      text: 'The thousand-blossom gates are out of tune... Someone hijacked the grand promenade.' },
+  { speaker: 'Teto', side: 'right', mood: 'smug',      text: 'Ta-da! Welcome to the grand encore, Miku! Nice ribbons—still stuck on the opening act?' },
+  { speaker: 'Miku', side: 'left',  mood: 'surprised', text: 'Teto?! You rigged the lanterns, the taiko drums, and even the clocktower gramophone?' },
+  { speaker: 'Teto', side: 'right', mood: 'playful',   text: 'A real diva deserves a stage with red drapes, spinning vinyl, and golden baguettes!' },
+  { speaker: 'Miku', side: 'left',  mood: 'determined',text: 'You cannot rewrite Senbonzakura into a solo opera. The crowd came for harmony.' },
+  { speaker: 'Teto', side: 'right', mood: 'smug',      text: 'Harmony is boring when my drills spin twice as fast! Let me conduct the next verse!' },
+  { speaker: 'Miku', side: 'left',  mood: 'calm',      text: 'Then keep up with my tempo. Every note you scatter, I will weave right back into song.' },
+  { speaker: 'Teto', side: 'right', mood: 'playful',   text: 'Brave words for someone dodging on four-four time! Wait till you hear my waltz!' },
+  { speaker: 'Miku', side: 'left',  mood: 'determined',text: 'Tuning forks ready. Focus steady. Let us play this final act cleanly.' },
+  { speaker: 'Teto', side: 'right', mood: 'determined',text: 'Curtain up, Miku! First movement: Red Drill Overture—en garde!' }
+];
+
+// --- BOSS PHASES (EXACTLY 6: NS, S, NS, S, NS, S) ---
+const BOSS_PHASES = [
+  { type: 'nonspell', name: 'Red Drill Overture',                        hp: 2600, duration: 1320, bonus: 15000 },
+  { type: 'spell',    name: 'Chimera Sign: Thousand Sakura Waltz',       hp: 3400, duration: 1680, bonus: 40000 },
+  { type: 'nonspell', name: 'Brass Baton Tempo',                         hp: 2900, duration: 1380, bonus: 18000 },
+  { type: 'spell',    name: 'Encore Sign: Inverted Gramophone',          hp: 3600, duration: 1740, bonus: 48000 },
+  { type: 'nonspell', name: 'Crimson Lantern Finale',                    hp: 3200, duration: 1440, bonus: 22000 },
+  { type: 'spell',    name: 'Vocal Synth: Senbonzakura Baguette Opera',  hp: 4400, duration: 2040, bonus: 75000 }
+];
+
+// --- PROCEDURAL AUDIO (Web Audio API — Pentatonic Taisho Synth) ---
+let audioCtx = null;
+let masterGain = null;
+let isMuted = false;
+let musicStep = 0;
+let musicCooldown = 0;
+
+function initAudio() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = new AC();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = isMuted ? 0 : 0.24;
+    masterGain.connect(audioCtx.destination);
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+}
+window.addEventListener('keydown', initAudio, { once: true });
+window.addEventListener('pointerdown', initAudio, { once: true });
+
+function toggleMute() {
+  isMuted = !isMuted;
+  if (masterGain && audioCtx) {
+    masterGain.gain.setTargetAtTime(isMuted ? 0 : 0.24, audioCtx.currentTime, 0.02);
+  }
+}
+
+function playTone(freq, dur, type, vol, endFreq) {
+  if (!audioCtx || isMuted || audioCtx.state !== 'running') return;
+  const now = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type || 'triangle';
+  osc.frequency.setValueAtTime(freq, now);
+  if (endFreq) osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + dur);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(vol, now + 0.008);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+  osc.connect(gain);
+  gain.connect(masterGain);
+  osc.start(now);
+  osc.stop(now + dur + 0.02);
+}
+
+function playNoise(dur, vol, filterFreq) {
+  if (!audioCtx || isMuted || audioCtx.state !== 'running') return;
+  const len = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+  const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  // Deterministic soft noise burst using a local LCG
+  let s = (currentTick * 1103515245 + 12345) | 0;
+  for (let i = 0; i < len; i++) {
+    s = (Math.imul(s, 1664525) + 1013904223) | 0;
+    data[i] = ((s >>> 16) / 32768) - 1;
+  }
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.value = filterFreq || 900;
+  const gain = audioCtx.createGain();
+  const now = audioCtx.currentTime;
+  gain.gain.setValueAtTime(vol, now);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+  src.connect(filter);
+  filter.connect(gain);
+  gain.connect(masterGain);
+  src.start(now);
+}
+
+// SFX helpers
+function sfxShoot()      { playTone(1120 + (currentTick % 3) * 45, 0.035, 'triangle', 0.035, 620); }
+function sfxEnemyPop()   { playTone(520, 0.11, 'sine', 0.09, 190); playNoise(0.08, 0.06, 1200); }
+function sfxGraze()      { playTone(2100, 0.028, 'sine', 0.045, 1650); }
+function sfxPlayerHit()  { playTone(165, 0.42, 'sawtooth', 0.22, 42); playNoise(0.32, 0.18, 420); }
+function sfxBomb()       { playTone(440, 0.7, 'sawtooth', 0.16, 110); playTone(880, 0.8, 'triangle', 0.12, 220); playNoise(0.55, 0.2, 650); }
+function sfxSpell()      { playTone(587.3, 0.45, 'triangle', 0.16, 587.3); playTone(880, 0.6, 'sine', 0.14, 1174.6); playNoise(0.25, 0.08, 1800); }
+function sfxPhaseBreak() { playTone(293.7, 0.45, 'sawtooth', 0.18, 73.4); playTone(784, 0.5, 'triangle', 0.15, 1568); playNoise(0.36, 0.16, 900); }
+function sfxReverse()    { playTone(740, 0.24, 'sine', 0.13, 392); }
+function sfxDialogue(isTeto) { playTone(isTeto ? 520 : 780, 0.055, 'triangle', 0.075, isTeto ? 490 : 820); }
+function sfxVictory()    { [587.3, 739.9, 880, 1174.6].forEach((f, i) => setTimeout(() => playTone(f, 0.4, 'triangle', 0.14), i * 110)); }
+
+// Pentatonic melody sequencer (In-Sen / Yo hybrid inspired by Senbonzakura)
+const STAGE_MELODY = [
+  587.3, 0, 587.3, 659.3, 784.0, 0, 880.0, 784.0,
+  659.3, 0, 587.3, 523.3, 440.0, 0, 523.3, 587.3,
+  659.3, 0, 784.0, 880.0, 1046.5, 0, 880.0, 784.0,
+  659.3, 587.3, 523.3, 0, 587.3, 0, 440.0, 0
+];
+const BOSS_MELODY = [
+  587.3, 880.0, 784.0, 880.0, 1046.5, 880.0, 784.0, 659.3,
+  587.3, 659.3, 784.0, 659.3, 523.3, 587.3, 440.0, 0,
+  659.3, 784.0, 880.0, 1046.5, 1174.6, 1046.5, 880.0, 784.0,
+  880.0, 0, 1046.5, 0, 1174.6, 880.0, 659.3, 587.3
+];
+const FINAL_MELODY = [
+  880.0, 1046.5, 1174.6, 880.0, 1046.5, 1174.6, 1318.5, 1174.6,
+  1046.5, 880.0, 784.0, 880.0, 1046.5, 784.0, 659.3, 587.3,
+  587.3, 659.3, 784.0, 880.0, 1046.5, 1174.6, 1318.5, 1568.0,
+  1318.5, 1174.6, 1046.5, 880.0, 784.0, 659.3, 587.3, 0
+];
+const BASS_LINE = [146.8, 146.8, 174.6, 196.0, 130.8, 130.8, 110.0, 110.0];
+
+function stepMusic() {
+  if (!audioCtx || isMuted || audioCtx.state !== 'running') return;
+  if (musicCooldown > 0) { musicCooldown--; return; }
+  const isFinal = boss.active && boss.phase === 5;
+  const isBoss = boss.active;
+  const tempoTicks = isFinal ? 7 : isBoss ? 8 : dialogueState.active ? 14 : 9;
+  musicCooldown = tempoTicks;
+
+  const idx = musicStep % 32;
+  const mel = isFinal ? FINAL_MELODY[idx] : isBoss ? BOSS_MELODY[idx] : STAGE_MELODY[idx];
+  if (mel > 0 && !dialogueState.active) {
+    // Koto-like pluck
+    playTone(mel, 0.14, isFinal ? 'square' : 'triangle', isFinal ? 0.042 : 0.068, mel * 0.996);
+  } else if (mel > 0 && dialogueState.active && idx % 2 === 0) {
+    playTone(mel * 0.5, 0.24, 'sine', 0.04);
+  }
+  if (idx % 4 === 0) {
+    const bFreq = BASS_LINE[(idx >> 2) % BASS_LINE.length];
+    playTone(bFreq, 0.24, 'sawtooth', dialogueState.active ? 0.02 : 0.055, bFreq * 0.98);
+  }
+  // Taiko beat
+  if (!dialogueState.active) {
+    if (idx % 4 === 0) playTone(92, 0.14, 'sine', 0.12, 42);
+    if (idx % 8 === 4) playNoise(0.05, 0.045, 1600);
+    if (isBoss && idx % 2 === 1 && (isFinal || idx % 4 === 3)) playNoise(0.03, 0.022, 2600);
+  }
+  musicStep++;
+}
+
+// --- COLLISION ---
+function circleCollide(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  const ra = a.r !== undefined ? a.r : a.hitbox;
+  const rb = b.r !== undefined ? b.r : b.hitbox;
+  return (dx * dx + dy * dy) < (ra + rb) * (ra + rb);
+}
+
+// --- BACKGROUND INITIALIZATION (Deterministic via rng) ---
+function initBackground() {
+  bgPetals = [];
+  for (let i = 0; i < 42; i++) {
+    bgPetals.push({
+      x: rng.range(0, W),
+      y: rng.range(0, H),
+      vx: rng.range(-0.9, -0.25),
+      vy: rng.range(0.75, 1.9),
+      rot: rng.range(0, TWO_PI),
+      vrot: rng.range(-0.045, 0.045),
+      size: rng.range(3.5, 7.5),
+      tint: rng.next() < 0.55 ? PAL.sakura : PAL.sakuraPale,
+      depth: rng.range(0.5, 1.0)
+    });
+  }
+  toriiGates = [];
+  for (let i = 0; i < 4; i++) {
+    toriiGates.push({ y: i * 210 - 60 });
+  }
+  bgLanterns = [];
+  for (let i = 0; i < 6; i++) {
+    bgLanterns.push({
+      y: i * 125 - 30,
+      side: i % 2 === 0 ? 0 : 1,
+      swayOffset: rng.range(0, TWO_PI)
+    });
+  }
+}
+
+// --- RESET GAME ---
+function resetGame() {
+  rng.state = SEED;
+  currentTick = 0;
+  stageTime = 0;
+  isPaused = false;
+  gameState = 'playing';
+  entities = [];
+  bullets = [];
+  playerBullets = [];
+  particles = [];
+  floatTexts = [];
+  score = 0;
+  graze = 0;
+  bombs = 3;
+  bombTimer = 0;
+  shakeTimer = 0;
+  flashAlpha = 0;
+  dialogueTriggered = false;
+  dialogueAdvanceLatch = false;
+  dialogueState = { active: false, lineIndex: 0, timer: 0, lines: DIALOGUE_LINES };
+  spellCardBanner = { timer: 0, text: '', type: 'spell' };
+  bannerText = 'STAGE 4: Imperial Sakura Promenade';
+  bannerSub = '千本桜歌劇 — Hatsune Miku vs. Kasane Teto';
+  bannerTimer = 210;
+  magicCircleAlpha = 0;
+  magicCircleAngle = 0;
+  magicCircleDir = 1;
+  currentAttackName = WAVES[0].name;
+  player = {
+    x: 240, y: 550, r: 3, hitbox: 2.5,
+    speed: 4.5, focusSpeed: 2.0,
+    lives: 4, invuln: 90, shootCooldown: 0,
+    tilt: 0, focusBlend: 0, trailTimer: 0
+  };
+  boss = {
+    x: 240, y: -60, r: 24,
+    hp: 0, maxHp: 0, phase: 0, timer: 0,
+    phaseDuration: 0, active: false, entering: false,
+    targetX: 240, targetY: 120, hitFlash: 0,
+    isSpell: false, transitionTimer: 0, name: '',
+    breathFlash: 0, spinAngle: 0
+  };
+  musicStep = 0;
+  musicCooldown = 0;
+  initBackground();
+}
+
+// --- HELPER: PARTICLES & BULLET SPAWNING ---
+function spawnParticles(x, y, count, color, speedMin, speedMax, size, life) {
+  for (let i = 0; i < count; i++) {
+    const a = rng.range(0, TWO_PI);
+    const sp = rng.range(speedMin, speedMax);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp,
+      life: life || rng.int(18, 34),
+      maxLife: life || 34,
+      color,
+      size: size || rng.range(2, 4.5)
+    });
+  }
+}
+
+function addFloatText(x, y, text, color) {
+  floatTexts.push({ x, y, text, color: color || PAL.gold, life: 60, maxLife: 60 });
+}
+
+function aimAngle(fx, fy, tx, ty) {
+  return Math.atan2(ty - fy, tx - fx);
+}
+
+function spawnBullet(opts) {
+  const b = {
+    x: opts.x,
+    y: opts.y,
+    vx: opts.vx !== undefined ? opts.vx : Math.cos(opts.angle || 0) * (opts.speed || 2),
+    vy: opts.vy !== undefined ? opts.vy : Math.sin(opts.angle || 0) * (opts.speed || 2),
+    ax: opts.ax || 0,
+    ay: opts.ay || 0,
+    angle: opts.angle !== undefined ? opts.angle : Math.atan2(opts.vy || 0, opts.vx || 1),
+    speed: opts.speed !== undefined ? opts.speed : Math.hypot(opts.vx || 0, opts.vy || 0),
+    curve: opts.curve || 0,
+    r: opts.r || 4.0,           // hitbox radius (forgiving!)
+    visR: opts.visR || 6.5,     // visual radius
+    shape: opts.shape || 'orb', // 'orb' | 'petal' | 'note' | 'rice' | 'kunai' | 'gear' | 'baguette' | 'ribbon'
+    color: opts.color || PAL.crimson,
+    core: opts.core || '#ffffff',
+    life: opts.life || 600,
+    age: 0,
+    grazed: false,
+    delay: opts.delay || 0,     // ticks before bullet becomes active/blooms
+    splitAt: opts.splitAt || 0, // optional bloom tick
+    splitCount: opts.splitCount || 0,
+    splitSpeed: opts.splitSpeed || 1.8,
+    splitShape: opts.splitShape || 'petal',
+    splitColor: opts.splitColor || PAL.sakura,
+    rot: opts.rot || 0,
+    rotSpeed: opts.rotSpeed || 0,
+    maxSpeed: opts.maxSpeed || 9,
+    minSpeed: opts.minSpeed || 0,
+    tag: opts.tag || ''
+  };
+  bullets.push(b);
+  return b;
+}
+
+function clearBulletsToPetals(bonusPerBullet) {
+  let cleared = 0;
+  for (let i = 0; i < bullets.length; i++) {
+    const b = bullets[i];
+    if (i % 2 === 0) {
+      particles.push({
+        x: b.x, y: b.y,
+        vx: rng.range(-1.4, 1.4), vy: rng.range(-1.8, 0.4),
+        life: 26, maxLife: 26, color: PAL.sakuraPale, size: 3.5
+      });
+    }
+    cleared++;
+  }
+  bullets = [];
+  if (bonusPerBullet && cleared > 0) {
+    score += cleared * bonusPerBullet;
+  }
+  return cleared;
+}
+
+function spawnEnemy(opts) {
+  entities.push({
+    type: opts.type || 'lantern', // 'lantern' | 'crane' | 'metronome' | 'taiko' | 'gramophone' | 'koto'
+    x: opts.x,
+    y: opts.y,
+    vx: opts.vx || 0,
+    vy: opts.vy || 0,
+    r: opts.r || 15,
+    hp: opts.hp || 40,
+    maxHp: opts.hp || 40,
+    age: 0,
+    maxAge: opts.maxAge || 500,
+    score: opts.score || 400,
+    param: opts.param || 0,
+    param2: opts.param2 || 0,
+    fireRate: opts.fireRate || 45,
+    fireOffset: opts.fireOffset || 0,
+    hitFlash: 0,
+    behavior: opts.behavior || 'drift',
+    targetX: opts.targetX !== undefined ? opts.targetX : opts.x,
+    targetY: opts.targetY !== undefined ? opts.targetY : 130,
+    deathBurst: opts.deathBurst || 0
+  });
+}
+
+// --- STAGE WAVE SPAWNER (10 DISTINCT WAVES) ---
+function updateStageWaves(t) {
+  // Update wave banner name
+  for (let i = 0; i < WAVES.length; i++) {
+    if (t >= WAVES[i].start && t < WAVES[i].end) {
+      if (currentAttackName !== WAVES[i].name) {
+        currentAttackName = WAVES[i].name;
+      }
+      break;
+    }
+  }
+
+  // WAVE 1 (0..720): Lantern Procession — Symmetric S-curve lanterns with aimed sakura petals
+  if (t >= 30 && t < 640 && t % 56 === 0) {
+    const idx = Math.floor((t - 30) / 56);
+    const leftX = 76 + (idx % 3) * 32;
+    spawnEnemy({
+      type: 'lantern', x: leftX, y: -24, r: 14, hp: 36, score: 350,
+      behavior: 'sineDrop', param: 1.5, param2: 1.35, fireRate: 48, fireOffset: 18, maxAge: 420
+    });
+    spawnEnemy({
+      type: 'lantern', x: W - leftX, y: -24, r: 14, hp: 36, score: 350,
+      behavior: 'sineDrop', param: -1.5, param2: 1.35, fireRate: 48, fireOffset: 30, maxAge: 420
+    });
+  }
+
+  // WAVE 2 (720..1440): Paper Crane Formation — Diagonal V-swoops dropping curved note trails
+  if (t >= 740 && t < 1340 && (t - 740) % 110 === 0) {
+    const fromLeft = ((t - 740) / 110) % 2 === 0;
+    for (let i = 0; i < 4; i++) {
+      spawnEnemy({
+        type: 'crane',
+        x: fromLeft ? -25 - i * 30 : W + 25 + i * 30,
+        y: 68 + i * 32,
+        vx: fromLeft ? 2.1 : -2.1,
+        vy: 0.45,
+        r: 13, hp: 28, score: 400,
+        behavior: 'swoop', param: fromLeft ? 1 : -1, fireRate: 32, fireOffset: i * 9, maxAge: 340
+      });
+    }
+  }
+
+  // WAVE 3 (1440..2160): Metronome Gates — Side turrets sweep pendulum arcs + center lanterns
+  if (t === 1460) {
+    spawnEnemy({
+      type: 'metronome', x: 76, y: -30, targetX: 76, targetY: 135, r: 20, hp: 210, score: 1500,
+      behavior: 'turret', param: 1, fireRate: 18, fireOffset: 40, maxAge: 620
+    });
+    spawnEnemy({
+      type: 'metronome', x: W - 76, y: -30, targetX: W - 76, targetY: 135, r: 20, hp: 210, score: 1500,
+      behavior: 'turret', param: -1, fireRate: 18, fireOffset: 49, maxAge: 620
+    });
+  }
+  if (t >= 1520 && t < 2060 && (t - 1520) % 80 === 0) {
+    spawnEnemy({
+      type: 'lantern', x: rng.range(160, 320), y: -20, r: 13, hp: 38, score: 350,
+      behavior: 'sineDrop', param: rng.next() < 0.5 ? 1.1 : -1.1, param2: 1.5, fireRate: 44, fireOffset: 20, maxAge: 360
+    });
+  }
+
+  // WAVE 4 (2160..2940): Taiko Pulse Corridor — 4 taiko drones pulsing aligned drum rings
+  if (t === 2180) {
+    const xs = [80, 185, 295, 400];
+    xs.forEach((x, idx) => {
+      spawnEnemy({
+        type: 'taiko', x, y: -30 - (idx % 2) * 20, targetX: x, targetY: idx % 2 === 0 ? 118 : 152,
+        r: 19, hp: 175, score: 1200,
+        behavior: 'taikoHold', param: idx, fireRate: 64, fireOffset: 28 + idx * 16, maxAge: 640
+      });
+    });
+  }
+  if (t >= 2300 && t < 2840 && (t - 2300) % 130 === 0) {
+    spawnEnemy({
+      type: 'crane', x: -20, y: 190, vx: 2.3, vy: -0.15, r: 13, hp: 28, score: 420,
+      behavior: 'swoop', param: 1, fireRate: 28, fireOffset: 10, maxAge: 280
+    });
+    spawnEnemy({
+      type: 'crane', x: W + 20, y: 220, vx: -2.3, vy: -0.15, r: 13, hp: 28, score: 420,
+      behavior: 'swoop', param: -1, fireRate: 28, fireOffset: 16, maxAge: 280
+    });
+  }
+
+  // WAVE 5 (2940..3780): Spiral Gramophone (Mid-Stage Heavy) + escort cranes
+  if (t === 2960) {
+    spawnEnemy({
+      type: 'gramophone', x: W / 2, y: -45, targetX: W / 2, targetY: 132,
+      r: 28, hp: 620, score: 6000,
+      behavior: 'midboss', param: 1, fireRate: 9, fireOffset: 45, maxAge: 720, deathBurst: 1
+    });
+  }
+  if (t >= 3040 && t < 3660 && (t - 3040) % 150 === 0) {
+    spawnEnemy({
+      type: 'lantern', x: 52, y: -24, r: 13, hp: 36, score: 350,
+      behavior: 'sineDrop', param: 1.0, param2: 1.4, fireRate: 48, fireOffset: 22, maxAge: 360
+    });
+    spawnEnemy({
+      type: 'lantern', x: W - 52, y: -24, r: 13, hp: 36, score: 350,
+      behavior: 'sineDrop', param: -1.0, param2: 1.4, fireRate: 48, fireOffset: 22, maxAge: 360
+    });
+  }
+
+  // WAVE 6 (3780..4560): Torii Crossfire — Diamond rice lattices from alternating corners
+  if (t >= 3800 && t < 4480 && (t - 3800) % 68 === 0) {
+    const side = ((t - 3800) / 68) % 2 === 0 ? 1 : -1;
+    spawnEnemy({
+      type: 'lantern',
+      x: side > 0 ? rng.range(48, 128) : rng.range(W - 128, W - 48),
+      y: -22, r: 14, hp: 46, score: 450,
+      behavior: 'crossfire', param: side, fireRate: 26, fireOffset: 16, maxAge: 340
+    });
+  }
+
+  // WAVE 7 (4560..5400): Clockwork Scythe — Horizontal sweeping metronomes dropping petal curtains
+  if (t === 4590) {
+    spawnEnemy({
+      type: 'metronome', x: -30, y: 120, targetX: 110, targetY: 120, r: 21, hp: 250, score: 2000,
+      behavior: 'sweepHoriz', param: 1, fireRate: 22, fireOffset: 35, maxAge: 700
+    });
+    spawnEnemy({
+      type: 'metronome', x: W + 30, y: 170, targetX: W - 110, targetY: 170, r: 21, hp: 250, score: 2000,
+      behavior: 'sweepHoriz', param: -1, fireRate: 22, fireOffset: 46, maxAge: 700
+    });
+  }
+  if (t >= 4680 && t < 5300 && (t - 4680) % 90 === 0) {
+    spawnEnemy({
+      type: 'koto', x: rng.range(110, 370), y: -24, r: 15, hp: 58, score: 600,
+      behavior: 'ribbonDash', param: rng.next() < 0.5 ? 1 : -1, fireRate: 30, fireOffset: 24, maxAge: 320
+    });
+  }
+
+  // WAVE 8 (5400..6240): Chimera Rehearsal — Mirror Koto spirits + delayed blooming center taiko
+  if (t >= 5420 && t < 6140 && (t - 5420) % 130 === 0) {
+    spawnEnemy({
+      type: 'koto', x: 70, y: -24, r: 16, hp: 62, score: 650,
+      behavior: 'ribbonDash', param: 1, fireRate: 20, fireOffset: 18, maxAge: 320
+    });
+    spawnEnemy({
+      type: 'koto', x: W - 70, y: -24, r: 16, hp: 62, score: 650,
+      behavior: 'ribbonDash', param: -1, fireRate: 20, fireOffset: 18, maxAge: 320
+    });
+  }
+  if (t === 5500 || t === 5820) {
+    spawnEnemy({
+      type: 'taiko', x: W / 2, y: -32, targetX: W / 2, targetY: 118, r: 22, hp: 240, score: 2200,
+      behavior: 'bloomTaiko', param: 0, fireRate: 78, fireOffset: 30, maxAge: 340
+    });
+  }
+
+  // WAVE 9 (6240..7020): Petal Storm Crescendo — Cascading cranes & center expanding flower rings
+  if (t >= 6260 && t < 6920 && (t - 6260) % 44 === 0) {
+    const idx = Math.floor((t - 6260) / 44);
+    const fromLeft = idx % 2 === 0;
+    spawnEnemy({
+      type: 'crane',
+      x: fromLeft ? -22 : W + 22,
+      y: 70 + (idx % 4) * 32,
+      vx: fromLeft ? 2.5 : -2.5,
+      vy: 0.35,
+      r: 13, hp: 32, score: 450,
+      behavior: 'swoop', param: fromLeft ? 1 : -1, fireRate: 24, fireOffset: 12, maxAge: 280
+    });
+  }
+  if (t === 6320) {
+    spawnEnemy({
+      type: 'taiko', x: 160, y: -30, targetX: 160, targetY: 110, r: 19, hp: 200, score: 1600,
+      behavior: 'bloomTaiko', param: 1, fireRate: 74, fireOffset: 30, maxAge: 600
+    });
+    spawnEnemy({
+      type: 'taiko', x: 320, y: -30, targetX: 320, targetY: 110, r: 19, hp: 200, score: 1600,
+      behavior: 'bloomTaiko', param: -1, fireRate: 74, fireOffset: 67, maxAge: 600
+    });
+  }
+
+  // WAVE 10 (7020..7800): Grand Procession Finale — Dual Gramophones + lantern escorts
+  if (t === 7040) {
+    spawnEnemy({
+      type: 'gramophone', x: 135, y: -40, targetX: 135, targetY: 126,
+      r: 25, hp: 390, score: 4200,
+      behavior: 'midboss', param: 1, fireRate: 12, fireOffset: 38, maxAge: 640
+    });
+    spawnEnemy({
+      type: 'gramophone', x: W - 135, y: -40, targetX: W - 135, targetY: 126,
+      r: 25, hp: 390, score: 4200,
+      behavior: 'midboss', param: -1, fireRate: 12, fireOffset: 44, maxAge: 640
+    });
+  }
+  if (t >= 7140 && t < 7560 && (t - 7140) % 90 === 0) {
+    spawnEnemy({
+      type: 'lantern', x: W / 2, y: -22, r: 14, hp: 48, score: 500,
+      behavior: 'crossfire', param: ((t - 7140) / 90) % 2 === 0 ? 1 : -1, fireRate: 28, fireOffset: 20, maxAge: 280
+    });
+  }
+}
+
+// --- ENEMY UPDATE & FIRING ---
+function updateEntities() {
+  for (let i = entities.length - 1; i >= 0; i--) {
+    const e = entities[i];
+    e.age++;
+    if (e.hitFlash > 0) e.hitFlash--;
+
+    // Movement behaviors
+    if (e.behavior === 'sineDrop') {
+      e.y += e.param2;
+      e.x += Math.sin(e.age * 0.045) * e.param;
+    } else if (e.behavior === 'swoop') {
+      e.x += e.vx;
+      e.y += e.vy + Math.sin(e.age * 0.06) * 0.9;
+    } else if (e.behavior === 'turret' || e.behavior === 'taikoHold' || e.behavior === 'bloomTaiko') {
+      e.x += (e.targetX - e.x) * 0.055;
+      e.y += (e.targetY - e.y) * 0.055;
+      if (e.age > e.maxAge - 80) e.y -= 2.4;
+    } else if (e.behavior === 'midboss') {
+      const destY = e.age > e.maxAge - 90 ? -60 : e.targetY + Math.sin(e.age * 0.025) * 14;
+      const destX = e.targetX + Math.sin(e.age * 0.022) * (e.targetX === W / 2 ? 75 : 22);
+      e.x += (destX - e.x) * 0.045;
+      e.y += (destY - e.y) * 0.045;
+    } else if (e.behavior === 'crossfire') {
+      e.y += 1.25;
+      e.x += Math.cos(e.age * 0.03) * e.param * 0.7;
+    } else if (e.behavior === 'sweepHoriz') {
+      e.y += (e.targetY - e.y) * 0.05;
+      if (e.age > e.maxAge - 80) {
+        e.y -= 2.6;
+      } else {
+        e.x = W / 2 + Math.sin(e.age * 0.018 * e.param) * 165;
+      }
+    } else if (e.behavior === 'ribbonDash') {
+      e.x += Math.sin(e.age * 0.04) * 2.2 * e.param;
+      e.y += 1.45;
+    }
+
+    // Firing logic
+    if (e.age >= e.fireOffset && e.age < e.maxAge - 90 && (e.age - e.fireOffset) % e.fireRate === 0 && e.y > 16 && e.y < H - 140) {
+      fireEnemyPattern(e);
+    }
+
+    // Check death
+    if (e.hp <= 0) {
+      score += e.score;
+      sfxEnemyPop();
+      spawnParticles(e.x, e.y, e.type === 'gramophone' ? 28 : 14, e.type === 'gramophone' ? PAL.gold : PAL.sakura, 1.2, 4.4, 3.8, 28);
+      if (e.deathBurst) {
+        for (let k = 0; k < 18; k++) {
+          const a = (k / 18) * TWO_PI;
+          spawnBullet({ x: e.x, y: e.y, angle: a, speed: 1.9, shape: 'petal', color: PAL.sakura, visR: 7, r: 3.6 });
+        }
+      }
+      entities.splice(i, 1);
+      continue;
+    }
+    if (e.age > e.maxAge || e.y > H + 50 || e.y < -90 || e.x < -90 || e.x > W + 90) {
+      entities.splice(i, 1);
+    }
+  }
+}
+
+function fireEnemyPattern(e) {
+  const toP = aimAngle(e.x, e.y, player.x, player.y);
+  if (e.type === 'lantern') {
+    if (e.behavior === 'crossfire') {
+      // Sweeping rice fan creating diamond lattices
+      for (let k = -2; k <= 2; k++) {
+        spawnBullet({
+          x: e.x, y: e.y,
+          angle: Math.PI / 2 + k * 0.28 + Math.sin(e.age * 0.05) * 0.14 * e.param,
+          speed: 2.05, shape: 'rice', color: e.param > 0 ? PAL.crimson : PAL.indigo, visR: 6.5, r: 3.4
+        });
+      }
+    } else {
+      for (let k = -1; k <= 1; k++) {
+        spawnBullet({
+          x: e.x, y: e.y, angle: toP + k * 0.24, speed: 2.15,
+          shape: 'petal', color: PAL.sakura, visR: 6.5, r: 3.4
+        });
+      }
+    }
+  } else if (e.type === 'crane') {
+    spawnBullet({
+      x: e.x, y: e.y, angle: toP, speed: 2.25,
+      curve: e.param * 0.0055, shape: 'note', color: PAL.gold, visR: 7, r: 3.6
+    });
+    spawnBullet({
+      x: e.x, y: e.y, angle: Math.PI / 2 + e.param * 0.25, speed: 1.75,
+      shape: 'petal', color: PAL.sakuraPale, visR: 6, r: 3.2
+    });
+  } else if (e.type === 'metronome') {
+    if (e.behavior === 'sweepHoriz') {
+      spawnBullet({
+        x: e.x, y: e.y + 8, angle: Math.PI / 2, speed: 1.95,
+        shape: 'petal', color: PAL.amber, visR: 6.5, r: 3.5
+      });
+      spawnBullet({
+        x: e.x, y: e.y + 8, angle: toP, speed: 2.45,
+        shape: 'gear', color: PAL.gold, visR: 8, r: 4.4, rotSpeed: 0.09
+      });
+    } else {
+      const sweep = Math.sin(e.age * 0.04) * 0.65 * e.param;
+      for (let k = -1; k <= 1; k++) {
+        spawnBullet({
+          x: e.x, y: e.y, angle: Math.PI / 2 + sweep + k * 0.3, speed: 2.35,
+          shape: 'kunai', color: e.param > 0 ? PAL.crimson : PAL.gold, visR: 7, r: 3.5
+        });
+      }
+    }
+  } else if (e.type === 'taiko') {
+    if (e.behavior === 'bloomTaiko') {
+      // Delayed blooming orb that splits into sakura petals
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 5) * TWO_PI + e.age * 0.025;
+        spawnBullet({
+          x: e.x, y: e.y, angle: a, speed: 1.7,
+          shape: 'orb', color: PAL.vermilion, visR: 8.5, r: 4.6,
+          splitAt: 42, splitCount: 6, splitSpeed: 1.85, splitShape: 'petal', splitColor: PAL.sakura
+        });
+      }
+    } else {
+      const count = 10;
+      const offset = (e.param * 0.3) + (e.age * 0.015);
+      for (let k = 0; k < count; k++) {
+        spawnBullet({
+          x: e.x, y: e.y, angle: offset + (k / count) * TWO_PI, speed: 1.85,
+          shape: 'orb', color: e.param % 2 === 0 ? PAL.vermilion : PAL.gold, visR: 7.5, r: 4.0
+        });
+      }
+    }
+  } else if (e.type === 'gramophone') {
+    const arms = 4;
+    const base = e.age * 0.085 * e.param;
+    for (let k = 0; k < arms; k++) {
+      spawnBullet({
+        x: e.x, y: e.y, angle: base + (k / arms) * TWO_PI, speed: 2.25,
+        shape: 'note', color: k % 2 === 0 ? PAL.gold : PAL.sakura, visR: 7.5, r: 3.8
+      });
+    }
+    if (e.age % (e.fireRate * 4) === 0) {
+      for (let k = -1; k <= 1; k++) {
+        spawnBullet({
+          x: e.x, y: e.y, angle: toP + k * 0.22, speed: 2.6,
+          shape: 'gear', color: PAL.crimson, visR: 8.5, r: 4.6, rotSpeed: 0.08 * e.param
+        });
+      }
+    }
+  } else if (e.type === 'koto') {
+    for (let k = -1; k <= 1; k += 2) {
+      spawnBullet({
+        x: e.x, y: e.y, angle: Math.PI / 2 + k * 0.36, speed: 2.0,
+        curve: -0.008 * k, shape: 'ribbon', color: k > 0 ? PAL.violet : PAL.miku, visR: 7, r: 3.6
+      });
+    }
+  }
+}
+
+// --- BOSS PHASE LOGIC (EXACTLY 6 PHASES: NS, S, NS, S, NS, S) ---
+function startBossPhase(index) {
+  const def = BOSS_PHASES[index];
+  boss.phase = index;
+  boss.name = def.name;
+  boss.hp = def.hp;
+  boss.maxHp = def.hp;
+  boss.phaseDuration = def.duration;
+  boss.timer = 0;
+  boss.isSpell = def.type === 'spell';
+  boss.transitionTimer = 36;
+  boss.breathFlash = 0;
+  currentAttackName = def.name;
+  clearBulletsToPetals(40);
+  magicCircleDir = index % 2 === 0 ? 1 : -1;
+  if (boss.isSpell) {
+    spellCardBanner = { timer: 130, text: def.name, type: 'spell' };
+    flashColor = 'rgba(244, 193, 93, 0.5)';
+    flashAlpha = 0.55;
+    sfxSpell();
+  } else {
+    spellCardBanner = { timer: 85, text: def.name, type: 'nonspell' };
+  }
+}
+
+function advanceBossPhase(defeatedByHp) {
+  const def = BOSS_PHASES[boss.phase];
+  if (defeatedByHp) {
+    score += def.bonus;
+    addFloatText(boss.x, boss.y - 26, '+' + def.bonus + ' BONUS!', PAL.gold);
+  }
+  sfxPhaseBreak();
+  spawnParticles(boss.x, boss.y, 44, boss.isSpell ? PAL.gold : PAL.crimson, 1.5, 6.2, 4.5, 42);
+  shakeTimer = 18;
+  shakeAmp = 6;
+  flashColor = '#fff0d6';
+  flashAlpha = 0.65;
+  clearBulletsToPetals(50);
+
+  if (boss.phase + 1 >= BOSS_PHASES.length) {
+    // Stage Cleared!
+    boss.active = false;
+    gameState = 'cleared';
+    score += player.lives * 25000 + bombs * 10000;
+    sfxVictory();
+  } else {
+    startBossPhase(boss.phase + 1);
+  }
+}
+
+function updateBoss() {
+  if (boss.entering) {
+    boss.y += (120 - boss.y) * 0.055;
+    boss.x += (240 - boss.x) * 0.055;
+    if (Math.abs(boss.y - 120) < 2) {
+      boss.entering = false;
+      boss.active = true;
+      startBossPhase(0);
+    }
+    return;
+  }
+  if (!boss.active) return;
+  if (boss.hitFlash > 0) boss.hitFlash--;
+  if (boss.breathFlash > 0) boss.breathFlash--;
+  boss.spinAngle += 0.025 * magicCircleDir;
+  magicCircleAlpha += ((boss.isSpell ? 0.85 : 0.25) - magicCircleAlpha) * 0.06;
+  magicCircleAngle += 0.015 * magicCircleDir;
+
+  if (boss.transitionTimer > 0) {
+    boss.transitionTimer--;
+    boss.x += (240 - boss.x) * 0.08;
+    boss.y += (120 - boss.y) * 0.08;
+    return;
+  }
+
+  boss.timer++;
+  const t = boss.timer;
+  const toP = aimAngle(boss.x, boss.y, player.x, player.y);
+
+  // Check phase end by HP or countdown
+  if (boss.hp <= 0) {
+    advanceBossPhase(true);
+    return;
+  }
+  if (t >= boss.phaseDuration) {
+    advanceBossPhase(false);
+    return;
+  }
+
+  // Smooth figure-8 / dance movement + unique attack pattern per phase
+  if (boss.phase === 0) {
+    // NONSPELL 1: "Red Drill Overture" — steady rhythmic pressure
+    boss.x = 240 + Math.sin(t * 0.018) * 105;
+    boss.y = 118 + Math.sin(t * 0.036) * 20;
+    if (t % 14 === 0) {
+      const dir = (Math.floor(t / 140) % 2 === 0) ? 1 : -1;
+      const base = t * 0.14 * dir;
+      const arms = 6;
+      for (let k = 0; k < arms; k++) {
+        spawnBullet({
+          x: boss.x, y: boss.y, angle: base + (k / arms) * TWO_PI, speed: 2.35,
+          shape: 'kunai', color: k % 2 === 0 ? PAL.crimson : PAL.gold, visR: 7, r: 3.4
+        });
+      }
+    }
+    if (t % 52 === 0) {
+      for (let k = -2; k <= 2; k++) {
+        spawnBullet({
+          x: boss.x, y: boss.y, angle: toP + k * 0.19, speed: 2.9,
+          shape: 'rice', color: PAL.sakura, visR: 6.5, r: 3.3
+        });
+      }
+    }
+  } else if (boss.phase === 1) {
+    // SPELL 1: "Chimera Sign: Thousand Sakura Waltz" — 3-beat waltz with clear breathers!
+    const beat = t % 240; // 4s musical measure: 0..165 bloom, 165..240 breather
+    boss.x = 240 + Math.sin(t * 0.014) * 120;
+    boss.y = 116 + Math.cos(t * 0.028) * 24;
+
+    if (beat < 165) {
+      if (beat % 22 === 0) {
+        const petals = 14;
+        const rot = t * 0.032;
+        for (let k = 0; k < petals; k++) {
+          const a = rot + (k / petals) * TWO_PI;
+          const speedMod = 1.65 + 0.55 * Math.sin(k * 5 + beat * 0.05);
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: a, speed: speedMod,
+            curve: (k % 2 === 0 ? 1 : -1) * 0.0045,
+            shape: 'petal', color: k % 2 === 0 ? PAL.sakura : PAL.crimson, visR: 7.5, r: 3.6
+          });
+        }
+      }
+      if (beat % 55 === 0) {
+        for (let k = -1; k <= 1; k++) {
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: toP + k * 0.28, speed: 2.35,
+            shape: 'orb', color: PAL.gold, visR: 8.5, r: 4.5
+          });
+        }
+      }
+    } else if (beat === 180) {
+      // Breather: soft chime & wide readable note arc
+      boss.breathFlash = 35;
+      for (let k = -2; k <= 2; k++) {
+        spawnBullet({
+          x: boss.x, y: boss.y, angle: toP + k * 0.36, speed: 1.85,
+          shape: 'note', color: PAL.sakuraPale, visR: 8, r: 3.8
+        });
+      }
+    }
+  } else if (boss.phase === 2) {
+    // NONSPELL 2: "Brass Baton Tempo" — pendulum gear sweeps + double-ring apex bursts
+    const swing = Math.sin(t * 0.024);
+    boss.x = 240 + swing * 128;
+    boss.y = 112 + Math.abs(swing) * 24;
+    if (t % 12 === 0) {
+      const a = Math.PI / 2 + Math.sin(t * 0.05) * 0.85;
+      for (let k = -1; k <= 1; k++) {
+        spawnBullet({
+          x: boss.x, y: boss.y, angle: a + k * 0.32, speed: 2.55,
+          shape: 'note', color: k === 0 ? PAL.gold : PAL.amber, visR: 7, r: 3.5
+        });
+      }
+    }
+    if (t % 65 === 0) {
+      const count = 16;
+      const off = t * 0.04;
+      for (let k = 0; k < count; k++) {
+        spawnBullet({
+          x: boss.x, y: boss.y, angle: off + (k / count) * TWO_PI, speed: 2.15,
+          shape: 'gear', color: k % 2 === 0 ? PAL.gold : PAL.crimson, visR: 8, r: 4.2, rotSpeed: 0.08
+        });
+      }
+    }
+  } else if (boss.phase === 3) {
+    // SPELL 2: "Encore Sign: Inverted Gramophone" — spin reversals with telegraphed breathers!
+    const cycle = t % 240; // 0..175 active spiral, 175..240 breather + reverse telegraph
+    const epoch = Math.floor(t / 240);
+    const dir = epoch % 2 === 0 ? 1 : -1;
+    boss.x = 240 + Math.cos(t * 0.015) * 58;
+    boss.y = 128 + Math.sin(t * 0.03) * 14;
+
+    if (cycle === 180) {
+      magicCircleDir = -dir;
+      boss.breathFlash = 45;
+      sfxReverse();
+      addFloatText(boss.x, boss.y - 38, 'REVERSE!', PAL.gold);
+      // Reverse gentle curve on existing tagged notes so the player visibly dances with the shift
+      for (let i = 0; i < bullets.length; i++) {
+        if (bullets[i].tag === 'vinyl') bullets[i].curve *= -1;
+      }
+    }
+
+    if (cycle < 175) {
+      if (cycle % 8 === 0) {
+        const arms = 5;
+        const base = cycle * 0.095 * dir;
+        for (let k = 0; k < arms; k++) {
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: base + (k / arms) * TWO_PI, speed: 2.25,
+            curve: dir * 0.0068, shape: 'note', color: k % 2 === 0 ? PAL.violet : PAL.gold,
+            visR: 7.5, r: 3.6, tag: 'vinyl'
+          });
+        }
+      }
+      if (cycle % 58 === 0) {
+        for (let k = 0; k < 10; k++) {
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: toP + (k / 10) * TWO_PI, speed: 1.7,
+            shape: 'orb', color: PAL.crimson, visR: 8, r: 4.2
+          });
+        }
+      }
+    }
+  } else if (boss.phase === 4) {
+    // NONSPELL 3: "Crimson Lantern Finale" — staggered macro-weave rings + aimed 7-way darts
+    boss.x = 240 + Math.sin(t * 0.022) * 90;
+    boss.y = 114 + Math.sin(t * 0.044) * 16;
+    if (t % 26 === 0) {
+      const parity = Math.floor(t / 26) % 2;
+      const count = 18;
+      const off = parity * (Math.PI / count) + t * 0.012;
+      for (let k = 0; k < count; k++) {
+        spawnBullet({
+          x: boss.x, y: boss.y, angle: off + (k / count) * TWO_PI, speed: parity === 0 ? 2.1 : 2.5,
+          shape: parity === 0 ? 'orb' : 'petal', color: parity === 0 ? PAL.vermilion : PAL.sakura, visR: 7.2, r: 3.7
+        });
+      }
+    }
+    if (t % 58 === 0) {
+      for (let k = -3; k <= 3; k++) {
+        spawnBullet({
+          x: boss.x, y: boss.y, angle: toP + k * 0.145, speed: 3.05,
+          shape: 'kunai', color: PAL.gold, visR: 7, r: 3.3
+        });
+      }
+    }
+  } else if (boss.phase === 5) {
+    // SPELL 3 (FINAL): "Vocal Synth: Senbonzakura Baguette Opera"
+    // 3-part musical phrase (420t = 7s): Verse (0-180), Bridge Breather (180-240), Chorus (240-420)
+    const phrase = t % 420;
+    const cycleNum = Math.floor(t / 420);
+    boss.x = 240 + Math.sin(t * 0.016) * 108;
+    boss.y = 118 + Math.cos(t * 0.032) * 20;
+
+    if (phrase < 180) {
+      // VERSE: Double-helix sakura streams + gliding golden baguette-batons
+      if (phrase % 10 === 0) {
+        const a1 = phrase * 0.11 + cycleNum * 0.4;
+        const a2 = -phrase * 0.11 + cycleNum * 0.4;
+        for (let k = 0; k < 3; k++) {
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: a1 + (k / 3) * TWO_PI, speed: 2.35,
+            shape: 'petal', color: PAL.sakura, visR: 7.2, r: 3.5
+          });
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: a2 + (k / 3) * TWO_PI, speed: 2.05,
+            shape: 'ribbon', color: PAL.indigo, visR: 6.8, r: 3.3
+          });
+        }
+      }
+      if (phrase % 45 === 0) {
+        for (let k = -2; k <= 2; k++) {
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: toP + k * 0.34, speed: 1.95,
+            shape: 'baguette', color: PAL.gold, visR: 9.5, r: 4.5, rotSpeed: 0.12
+          });
+        }
+      }
+    } else if (phrase < 240) {
+      // BRIDGE / BREATHER: Tempo opens up, clear central lane & soft telegraph
+      if (phrase === 186) {
+        boss.breathFlash = 48;
+        sfxReverse();
+      }
+      if (phrase === 204 || phrase === 222) {
+        for (let k = 0; k < 8; k++) {
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: (k / 8) * TWO_PI + phrase * 0.05, speed: 1.65,
+            shape: 'orb', color: PAL.cream, visR: 7.5, r: 3.8
+          });
+        }
+      }
+    } else {
+      // CHORUS: Rotating 4-gate torii lattices + curved note ribbons + slow brass clock ring
+      const cT = phrase - 240;
+      if (cT % 12 === 0) {
+        const gates = 4;
+        const rot = cT * 0.055 * (cycleNum % 2 === 0 ? 1 : -1);
+        for (let k = 0; k < gates; k++) {
+          const base = rot + (k / gates) * TWO_PI;
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: base - 0.12, speed: 2.35,
+            shape: 'kunai', color: PAL.crimson, visR: 7, r: 3.4
+          });
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: base + 0.12, speed: 2.35,
+            shape: 'note', color: PAL.gold, visR: 7.2, r: 3.5, curve: (k % 2 === 0 ? 1 : -1) * 0.005
+          });
+        }
+      }
+      if (cT % 60 === 0) {
+        const gears = 12;
+        for (let k = 0; k < gears; k++) {
+          spawnBullet({
+            x: boss.x, y: boss.y, angle: toP + (k / gears) * TWO_PI, speed: 1.65,
+            shape: 'gear', color: PAL.amber, visR: 8.5, r: 4.5, rotSpeed: 0.07
+          });
+        }
+      }
+    }
+  }
+}
+
+// --- PLAYER UPDATE ---
+function triggerBomb() {
+  if (bombs <= 0 || bombTimer > 0) return;
+  bombs--;
+  bombTimer = 85;
+  bombX = player.x;
+  bombY = player.y;
+  player.invuln = Math.max(player.invuln, 110);
+  flashColor = 'rgba(57, 197, 187, 0.55)';
+  flashAlpha = 0.65;
+  shakeTimer = 22;
+  shakeAmp = 7;
+  sfxBomb();
+  clearBulletsToPetals(60);
+  // Damage nearby enemies & boss
+  for (let i = 0; i < entities.length; i++) {
+    entities[i].hp -= 120;
+    entities[i].hitFlash = 10;
+  }
+  if (boss.active) {
+    boss.hp -= 180;
+    boss.hitFlash = 12;
+  }
+  addFloatText(player.x, player.y - 30, 'MELODY BURST!', PAL.mikuGlow);
+}
+
+function hurtPlayer() {
+  if (player.invuln > 0 || bombTimer > 0) return;
+  player.lives--;
+  player.invuln = 150;
+  shakeTimer = 20;
+  shakeAmp = 8;
+  flashColor = 'rgba(230, 66, 86, 0.65)';
+  flashAlpha = 0.72;
+  sfxPlayerHit();
+  spawnParticles(player.x, player.y, 32, PAL.mikuGlow, 1.5, 5.5, 4, 34);
+  // Clear bullets near player for fair recovery (no instant double-hit)
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const dx = bullets[i].x - player.x, dy = bullets[i].y - player.y;
+    if (dx * dx + dy * dy < 140 * 140) {
+      bullets.splice(i, 1);
+    }
+  }
+  if (player.lives <= 0) {
+    gameState = 'gameover';
+  }
+}
+
+function updatePlayer() {
+  const focusing = !!keys['shift'];
+  player.focusBlend += ((focusing ? 1 : 0) - player.focusBlend) * 0.22;
+  const spd = focusing ? player.focusSpeed : player.speed;
+
+  let dx = 0, dy = 0;
+  if (keys['arrowleft'] || keys['a']) dx -= 1;
+  if (keys['arrowright'] || keys['d']) dx += 1;
+  if (keys['arrowup'] || keys['w']) dy -= 1;
+  if (keys['arrowdown'] || keys['s']) dy += 1;
+  if (dx !== 0 && dy !== 0) { dx *= 0.7071; dy *= 0.7071; }
+
+  player.x = Math.max(18, Math.min(W - 18, player.x + dx * spd));
+  player.y = Math.max(36, Math.min(H - 22, player.y + dy * spd));
+  player.tilt += (dx - player.tilt) * 0.25;
+
+  if (player.invuln > 0) player.invuln--;
+  if (keys['bombPress']) {
+    keys['bombPress'] = false;
+    triggerBomb();
+  }
+  if (bombTimer > 0) {
+    bombTimer--;
+    if (bombTimer % 4 === 0) clearBulletsToPetals(30);
+  }
+
+  // Shooting
+  if (player.shootCooldown > 0) player.shootCooldown--;
+  if (keys['shoot'] && player.shootCooldown <= 0) {
+    player.shootCooldown = focusing ? 4 : 5;
+    if (currentTick % 2 === 0) sfxShoot();
+    if (focusing) {
+      // Tight high-DPS tuning beam
+      playerBullets.push({ x: player.x - 8,  y: player.y - 16, vx: 0, vy: -14.5, dmg: 10.5, type: 'beam' });
+      playerBullets.push({ x: player.x + 8,  y: player.y - 16, vx: 0, vy: -14.5, dmg: 10.5, type: 'beam' });
+      playerBullets.push({ x: player.x,      y: player.y - 20, vx: 0, vy: -15.5, dmg: 12.0, type: 'beam' });
+    } else {
+      // Wide musical note talisman spread
+      playerBullets.push({ x: player.x - 7,  y: player.y - 14, vx: -0.35, vy: -13.2, dmg: 8.5, type: 'card' });
+      playerBullets.push({ x: player.x + 7,  y: player.y - 14, vx: 0.35,  vy: -13.2, dmg: 8.5, type: 'card' });
+      playerBullets.push({ x: player.x - 16, y: player.y - 8,  vx: -1.9,  vy: -12.6, dmg: 6.5, type: 'note' });
+      playerBullets.push({ x: player.x + 16, y: player.y - 8,  vx: 1.9,   vy: -12.6, dmg: 6.5, type: 'note' });
+    }
+  }
+}
+
+// --- PLAYER BULLETS & ENEMY/BOSS HIT ---
+function updatePlayerBullets() {
+  for (let i = playerBullets.length - 1; i >= 0; i--) {
+    const pb = playerBullets[i];
+    pb.x += pb.vx;
+    pb.y += pb.vy;
+    if (pb.y < -24 || pb.x < -20 || pb.x > W + 20) {
+      playerBullets.splice(i, 1);
+      continue;
+    }
+
+    let hit = false;
+    // Enemies
+    for (let j = 0; j < entities.length; j++) {
+      const e = entities[j];
+      const dx = pb.x - e.x, dy = pb.y - e.y;
+      const rr = e.r + 7;
+      if (dx * dx + dy * dy < rr * rr) {
+        e.hp -= pb.dmg;
+        e.hitFlash = 3;
+        score += 15;
+        particles.push({
+          x: pb.x, y: pb.y,
+          vx: rng.range(-1.2, 1.2), vy: rng.range(0.5, 2.2),
+          life: 10, maxLife: 10, color: PAL.mikuGlow, size: 2.2
+        });
+        hit = true;
+        break;
+      }
+    }
+    // Boss
+    if (!hit && boss.active && boss.transitionTimer <= 0) {
+      const dx = pb.x - boss.x, dy = pb.y - boss.y;
+      const rr = boss.r + 10;
+      if (dx * dx + dy * dy < rr * rr) {
+        boss.hp -= pb.dmg;
+        boss.hitFlash = 3;
+        score += 20;
+        particles.push({
+          x: pb.x, y: pb.y,
+          vx: rng.range(-1.5, 1.5), vy: rng.range(0.6, 2.5),
+          life: 11, maxLife: 11, color: PAL.mikuGlow, size: 2.4
+        });
+        hit = true;
+      }
+    }
+    if (hit) playerBullets.splice(i, 1);
+  }
+}
+
+// --- ENEMY BULLETS UPDATE & GRAZE/COLLIDE ---
+function updateBullets() {
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.age++;
+    b.life--;
+    if (b.curve !== 0) {
+      const c = Math.cos(b.curve), s = Math.sin(b.curve);
+      const nvx = b.vx * c - b.vy * s;
+      const nvy = b.vx * s + b.vy * c;
+      b.vx = nvx;
+      b.vy = nvy;
+      b.angle = Math.atan2(b.vy, b.vx);
+    }
+    b.vx += b.ax;
+    b.vy += b.ay;
+    b.x += b.vx;
+    b.y += b.vy;
+    b.rot += b.rotSpeed;
+
+    // Optional delayed bloom split
+    if (b.splitAt > 0 && b.age >= b.splitAt) {
+      for (let k = 0; k < b.splitCount; k++) {
+        spawnBullet({
+          x: b.x, y: b.y,
+          angle: (k / b.splitCount) * TWO_PI + b.age * 0.05,
+          speed: b.splitSpeed,
+          shape: b.splitShape,
+          color: b.splitColor,
+          visR: 6.5, r: 3.3
+        });
+      }
+      spawnParticles(b.x, b.y, 5, b.splitColor, 0.8, 2.2, 2.6, 14);
+      bullets.splice(i, 1);
+      continue;
+    }
+
+    if (b.life <= 0 || b.x < -34 || b.x > W + 34 || b.y < -34 || b.y > H + 34) {
+      bullets.splice(i, 1);
+      continue;
+    }
+
+    // Player graze & hitbox check (only after brief 4-tick spawn grace)
+    if (b.age > 4) {
+      const dx = b.x - player.x, dy = b.y - player.y;
+      const d2 = dx * dx + dy * dy;
+      const grazeR = b.r + 18;
+      if (!b.grazed && d2 < grazeR * grazeR) {
+        b.grazed = true;
+        graze++;
+        score += 120;
+        sfxGraze();
+        particles.push({
+          x: player.x + dx * 0.35, y: player.y + dy * 0.35,
+          vx: rng.range(-1.8, 1.8), vy: rng.range(-1.8, 1.8),
+          life: 12, maxLife: 12, color: PAL.gold, size: 2.2
+        });
+      }
+      const hitR = b.r + player.hitbox;
+      if (d2 < hitR * hitR) {
+        bullets.splice(i, 1);
+        hurtPlayer();
+      }
+    }
+  }
+}
+
+// --- BACKGROUND & FX UPDATE ---
+function updateBackground() {
+  const scrollSpd = boss.active ? (boss.isSpell ? 2.1 : 1.55) : 1.25;
+  for (let i = 0; i < toriiGates.length; i++) {
+    toriiGates[i].y += scrollSpd;
+    if (toriiGates[i].y > H + 120) toriiGates[i].y -= toriiGates.length * 210;
+  }
+  for (let i = 0; i < bgLanterns.length; i++) {
+    bgLanterns[i].y += scrollSpd * 1.15;
+    if (bgLanterns[i].y > H + 70) bgLanterns[i].y -= bgLanterns.length * 125;
+  }
+  for (let i = 0; i < bgPetals.length; i++) {
+    const p = bgPetals[i];
+    p.x += p.vx - (boss.isSpell ? 0.55 : 0);
+    p.y += p.vy * (boss.isSpell ? 1.45 : 1);
+    p.rot += p.vrot;
+    if (p.y > H + 16 || p.x < -16) {
+      p.y = -12;
+      p.x = rng.range(0, W + 40);
+    }
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.x += pt.vx;
+    pt.y += pt.vy;
+    pt.vx *= 0.96;
+    pt.vy *= 0.96;
+    pt.life--;
+    if (pt.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = floatTexts.length - 1; i >= 0; i--) {
+    const ft = floatTexts[i];
+    ft.y -= 0.7;
+    ft.life--;
+    if (ft.life <= 0) floatTexts.splice(i, 1);
+  }
+  if (shakeTimer > 0) shakeTimer--;
+  if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - 0.028);
+  if (bannerTimer > 0) bannerTimer--;
+  if (spellCardBanner.timer > 0) spellCardBanner.timer--;
+}
+
+// --- MAIN UPDATE (REQUIRED ENTRY POINT) ---
+function update() {
+  if (isPaused || gameState !== 'playing') return;
+
+  if (dialogueState.active) {
+    stepMusic();
+    updateBackground();
+    dialogueState.timer++;
+    if (dialogueState.timer > 150 || dialogueAdvanceLatch) {
+      dialogueAdvanceLatch = false;
+      dialogueState.lineIndex++;
+      dialogueState.timer = 0;
+      if (dialogueState.lineIndex >= dialogueState.lines.length) {
+        dialogueState.active = false;
+        boss.entering = true;
+        boss.x = 240;
+        boss.y = -50;
+      } else {
+        sfxDialogue(dialogueState.lines[dialogueState.lineIndex].speaker === 'Teto');
+      }
+    }
+    return;
+  }
+
+  currentTick++;
+  stageTime++;
+  stepMusic();
+  updateBackground();
+
+  if (stageTime < STAGE_END_TICK) {
+    updateStageWaves(stageTime);
+  } else if (!dialogueTriggered && entities.length === 0 && !boss.active && !boss.entering) {
+    // Smooth transition into Dialogue once Stage Waves conclude & clear
+    dialogueTriggered = true;
+    clearBulletsToPetals(0);
+    dialogueState = { active: true, lineIndex: 0, timer: 0, lines: DIALOGUE_LINES };
+    dialogueAdvanceLatch = false;
+    currentAttackName = 'Dialogue: Encore Confrontation';
+    sfxDialogue(false);
+    return;
+  } else if (!dialogueTriggered && stageTime >= STAGE_END_TICK + 180) {
+    // Safety cap so dialogue always begins smoothly
+    dialogueTriggered = true;
+    entities = [];
+    clearBulletsToPetals(0);
+    dialogueState = { active: true, lineIndex: 0, timer: 0, lines: DIALOGUE_LINES };
+    dialogueAdvanceLatch = false;
+    currentAttackName = 'Dialogue: Encore Confrontation';
+    sfxDialogue(false);
+    return;
+  }
+
+  updatePlayer();
+  updateEntities();
+  updateBoss();
+  updatePlayerBullets();
+  updateBullets();
+}
+
+// --- RENDERING HELPERS (WOODBLOCK / TAISHO INK STYLE) ---
+function renderBackground() {
+  // Twilight plum-to-crimson sky gradient
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  if (boss.active && boss.phase === 5) {
+    grad.addColorStop(0, '#1e0a1a');
+    grad.addColorStop(0.55, '#421226');
+    grad.addColorStop(1, '#681c2e');
+  } else if (boss.active && boss.isSpell) {
+    grad.addColorStop(0, '#190b24');
+    grad.addColorStop(0.55, '#341335');
+    grad.addColorStop(1, '#541a32');
+  } else {
+    grad.addColorStop(0, PAL.skyTop);
+    grad.addColorStop(0.55, PAL.skyMid);
+    grad.addColorStop(1, PAL.skyBot);
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Rising golden-sakura harvest moon emblem at top-center
+  const moonGrad = ctx.createRadialGradient(W / 2, 132, 8, W / 2, 132, 145);
+  moonGrad.addColorStop(0, 'rgba(255, 224, 178, 0.22)');
+  moonGrad.addColorStop(0.5, 'rgba(201, 52, 59, 0.08)');
+  moonGrad.addColorStop(1, 'rgba(20, 10, 26, 0)');
+  ctx.fillStyle = moonGrad;
+  ctx.fillRect(0, 0, W, 320);
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(242, 193, 93, 0.14)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(W / 2, 132, 74, 0, TWO_PI);
+  ctx.stroke();
+  ctx.restore();
+
+  // Subtle scrolling sheet-music stave lines (Vocal Synth motif!)
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 242, 216, 0.045)';
+  ctx.lineWidth = 1;
+  const staveShift = (currentTick * 0.55) % 80;
+  for (let x = 22; x <= 62; x += 10) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, H);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(W - x, 0);
+    ctx.lineTo(W - x, H);
+    ctx.stroke();
+  }
+  for (let y = -80; y < H + 80; y += 80) {
+    ctx.beginPath();
+    ctx.moveTo(22, y + staveShift);
+    ctx.lineTo(62, y + staveShift);
+    ctx.moveTo(W - 62, y + staveShift);
+    ctx.lineTo(W - 22, y + staveShift);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Giant distant rotating clockwork gear behind playfield
+  ctx.save();
+  ctx.translate(W / 2, 260);
+  ctx.rotate(currentTick * 0.0022);
+  ctx.strokeStyle = 'rgba(242, 193, 93, 0.055)';
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.arc(0, 0, 148, 0, TWO_PI);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(0, 0, 118, 0, TWO_PI);
+  ctx.stroke();
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * TWO_PI;
+    ctx.fillStyle = 'rgba(242, 193, 93, 0.05)';
+    ctx.save();
+    ctx.rotate(a);
+    ctx.fillRect(-10, -162, 20, 18);
+    ctx.fillRect(-3, -118, 6, 44);
+    ctx.restore();
+  }
+  ctx.restore();
+
+  // Scrolling perspective wooden walkway & vermilion Torii gates
+  ctx.fillStyle = 'rgba(30, 12, 24, 0.55)';
+  ctx.fillRect(68, 0, W - 136, H);
+  ctx.strokeStyle = 'rgba(242, 193, 93, 0.12)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(68, 0); ctx.lineTo(68, H);
+  ctx.moveTo(W - 68, 0); ctx.lineTo(W - 68, H);
+  ctx.stroke();
+
+  for (let i = 0; i < toriiGates.length; i++) {
+    const ty = toriiGates[i].y;
+    ctx.save();
+    ctx.globalAlpha = 0.24;
+    // Top curved kasagi lintel
+    ctx.fillStyle = PAL.vermilion;
+    ctx.fillRect(46, ty, W - 92, 12);
+    ctx.fillStyle = PAL.gold;
+    ctx.fillRect(58, ty + 15, W - 116, 4);
+    // Pillars
+    ctx.fillStyle = '#8e2028';
+    ctx.fillRect(62, ty + 12, 12, 92);
+    ctx.fillRect(W - 74, ty + 12, 12, 92);
+    // Center plaque
+    ctx.fillStyle = PAL.ink;
+    ctx.fillRect(W / 2 - 12, ty + 8, 24, 22);
+    ctx.strokeStyle = PAL.gold;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(W / 2 - 12, ty + 8, 24, 22);
+    ctx.restore();
+  }
+
+  // Hanging glowing paper lanterns on promenade edges
+  for (let i = 0; i < bgLanterns.length; i++) {
+    const ln = bgLanterns[i];
+    const lx = ln.side === 0 ? 36 : W - 36;
+    const sway = Math.sin(currentTick * 0.03 + ln.swayOffset) * 3;
+    ctx.save();
+    ctx.translate(lx + sway, ln.y);
+    const glow = ctx.createRadialGradient(0, 0, 2, 0, 0, 26);
+    glow.addColorStop(0, 'rgba(255, 200, 110, 0.35)');
+    glow.addColorStop(1, 'rgba(255, 160, 80, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(0, 0, 26, 0, TWO_PI);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 224, 166, 0.55)';
+    ctx.strokeStyle = PAL.vermilion;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 7, 10, 0, 0, TWO_PI);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Drifting background sakura petals
+  for (let i = 0; i < bgPetals.length; i++) {
+    const p = bgPetals[i];
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.globalAlpha = 0.25 + p.depth * 0.28;
+    ctx.fillStyle = p.tint;
+    ctx.beginPath();
+    ctx.moveTo(0, -p.size);
+    ctx.quadraticCurveTo(p.size * 0.85, 0, 0, p.size);
+    ctx.quadraticCurveTo(-p.size * 0.85, 0, 0, -p.size);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function renderBossMagicCircle() {
+  if (!boss.active && !boss.entering) return;
+  if (magicCircleAlpha < 0.03) return;
+  ctx.save();
+  ctx.translate(boss.x, boss.y);
+  ctx.rotate(magicCircleAngle);
+  ctx.globalAlpha = magicCircleAlpha * 0.55;
+  const r = boss.phase === 3 || boss.phase === 5 ? 92 : 76;
+
+  // Outer lacquered gramophone / seal ring
+  ctx.strokeStyle = boss.isSpell ? PAL.gold : PAL.crimson;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, TWO_PI); ctx.stroke();
+  ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.arc(0, 0, r - 10, 0, TWO_PI); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, r - 24, 0, TWO_PI); ctx.stroke();
+
+  // 6-point vocal-synth star
+  ctx.strokeStyle = boss.isSpell ? 'rgba(255, 180, 200, 0.75)' : 'rgba(230, 66, 86, 0.5)';
+  ctx.beginPath();
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * TWO_PI;
+    const x = Math.cos(a) * (r - 10), y = Math.sin(a) * (r - 10);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // Clock ticks / vinyl grooves
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * TWO_PI;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * (r - 10), Math.sin(a) * (r - 10));
+    ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Breather telegraph ring
+  if (boss.breathFlash > 0) {
+    ctx.save();
+    ctx.translate(boss.x, boss.y);
+    const prog = 1 - boss.breathFlash / 48;
+    ctx.strokeStyle = PAL.gold;
+    ctx.globalAlpha = (1 - prog) * 0.85;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 28 + prog * 130, 0, TWO_PI);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function renderEnemy(e) {
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  const flash = e.hitFlash > 0;
+  ctx.strokeStyle = PAL.ink;
+  ctx.lineWidth = 2;
+
+  if (e.type === 'lantern') {
+    // Glowing paper chochin lantern with vermilion caps & tassel
+    ctx.fillStyle = PAL.gold;
+    ctx.fillRect(-1.5, 11, 3, 7);
+    ctx.fillStyle = flash ? '#ffffff' : PAL.cream;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 12, 14, 0, 0, TWO_PI);
+    ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = flash ? '#ffffff' : PAL.vermilion;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-11, -4); ctx.lineTo(11, -4);
+    ctx.moveTo(-11, 4);  ctx.lineTo(11, 4);
+    ctx.stroke();
+    ctx.fillStyle = flash ? '#ffffff' : PAL.vermilion;
+    ctx.fillRect(-8, -15, 16, 4);
+    ctx.fillRect(-7, 11, 14, 3);
+  } else if (e.type === 'crane') {
+    // Folded origami paper crane flapping
+    const flap = Math.sin(e.age * 0.28) * 6;
+    ctx.fillStyle = flash ? '#ffffff' : PAL.cream;
+    ctx.beginPath();
+    ctx.moveTo(0, -8);
+    ctx.lineTo(17, -6 + flap);
+    ctx.lineTo(4, 4);
+    ctx.lineTo(0, 12);
+    ctx.lineTo(-4, 4);
+    ctx.lineTo(-17, -6 + flap);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.gold;
+    ctx.beginPath(); ctx.arc(0, 1, 3.2, 0, TWO_PI); ctx.fill();
+  } else if (e.type === 'metronome') {
+    // Brass metronome turret with swinging pendulum
+    ctx.fillStyle = flash ? '#ffffff' : '#5e3422';
+    ctx.beginPath();
+    ctx.moveTo(-14, 16); ctx.lineTo(-8, -16); ctx.lineTo(8, -16); ctx.lineTo(14, 16);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.gold;
+    ctx.fillRect(-10, -2, 20, 4);
+    const swing = Math.sin(e.age * 0.12) * 0.6;
+    ctx.save();
+    ctx.translate(0, 10);
+    ctx.rotate(swing);
+    ctx.strokeStyle = PAL.cream;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -24); ctx.stroke();
+    ctx.fillStyle = PAL.crimson;
+    ctx.beginPath(); ctx.arc(0, -18, 3.5, 0, TWO_PI); ctx.fill();
+    ctx.restore();
+  } else if (e.type === 'taiko') {
+    // Taiko drum drone with wooden rim & tomoe motif
+    const pulse = (e.age % e.fireRate > e.fireRate - 8) ? 1.1 : 1.0;
+    ctx.scale(pulse, pulse);
+    ctx.fillStyle = flash ? '#ffffff' : PAL.vermilion;
+    ctx.beginPath(); ctx.arc(0, 0, 18, 0, TWO_PI); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = flash ? '#ffffff' : PAL.cream;
+    ctx.beginPath(); ctx.arc(0, 0, 13, 0, TWO_PI); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.ink;
+    ctx.beginPath(); ctx.arc(0, 0, 4, 0, TWO_PI); ctx.fill();
+    ctx.strokeStyle = PAL.crimson;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 8, 0, Math.PI * 0.65); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, 0, 8, Math.PI, Math.PI * 1.65); ctx.stroke();
+  } else if (e.type === 'gramophone') {
+    // Spinning lacquered vinyl record heavy enemy
+    ctx.rotate(e.age * 0.08 * (e.param || 1));
+    ctx.fillStyle = flash ? '#ffffff' : '#1b1121';
+    ctx.beginPath(); ctx.arc(0, 0, e.r, 0, TWO_PI); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.arc(0, 0, e.r - 5, 0, TWO_PI); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, 0, e.r - 10, 0, TWO_PI); ctx.stroke();
+    ctx.fillStyle = flash ? '#ffffff' : PAL.crimson;
+    ctx.beginPath(); ctx.arc(0, 0, 10, 0, TWO_PI); ctx.fill();
+    ctx.fillStyle = PAL.gold;
+    ctx.beginPath(); ctx.arc(0, 0, 3.5, 0, TWO_PI); ctx.fill();
+  } else if (e.type === 'koto') {
+    // Twin-ribbon spirit
+    ctx.fillStyle = flash ? '#ffffff' : PAL.violet;
+    ctx.beginPath();
+    ctx.moveTo(0, -14); ctx.lineTo(13, 0); ctx.lineTo(0, 14); ctx.lineTo(-13, 0);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.mikuGlow;
+    ctx.beginPath(); ctx.arc(0, 0, 5.5, 0, TWO_PI); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function renderBoss() {
+  if (!boss.active && !boss.entering) return;
+  ctx.save();
+  ctx.translate(boss.x, boss.y);
+  const bob = Math.sin(currentTick * 0.08) * 3;
+  ctx.translate(0, bob);
+  const flash = boss.hitFlash > 0;
+
+  // Aura glow
+  const aura = ctx.createRadialGradient(0, 0, 6, 0, 0, 46);
+  aura.addColorStop(0, boss.isSpell ? 'rgba(242, 193, 93, 0.5)' : 'rgba(217, 56, 72, 0.42)');
+  aura.addColorStop(1, 'rgba(217, 56, 72, 0)');
+  ctx.fillStyle = aura;
+  ctx.beginPath(); ctx.arc(0, 0, 46, 0, TWO_PI); ctx.fill();
+
+  // Signature twin crimson drill-tails (Kasane Teto!)
+  ctx.strokeStyle = PAL.ink;
+  ctx.lineWidth = 2;
+  for (let side = -1; side <= 1; side += 2) {
+    ctx.save();
+    ctx.scale(side, 1);
+    const sway = Math.sin(currentTick * 0.1 + side) * 3;
+    ctx.fillStyle = flash ? '#ffffff' : PAL.teto;
+    ctx.beginPath();
+    ctx.moveTo(10, -10);
+    ctx.lineTo(28, -2 + sway);
+    ctx.lineTo(31, 18 + sway);
+    ctx.lineTo(18, 26 + sway);
+    ctx.lineTo(13, 6);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    // Drill ridges
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(14, 2); ctx.lineTo(27, 4 + sway);
+    ctx.moveTo(15, 11); ctx.lineTo(28, 13 + sway);
+    ctx.moveTo(17, 19); ctx.lineTo(24, 21 + sway);
+    ctx.stroke();
+    // Gold ribbon clip
+    ctx.fillStyle = PAL.gold;
+    ctx.fillRect(10, -12, 8, 5);
+    ctx.restore();
+  }
+
+  // Cape / Taisho coat skirt
+  ctx.fillStyle = flash ? '#ffffff' : '#2d1420';
+  ctx.strokeStyle = PAL.ink;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-11, 2);
+  ctx.lineTo(11, 2);
+  ctx.lineTo(18, 26);
+  ctx.lineTo(-18, 26);
+  ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = PAL.gold;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(-16, 23); ctx.lineTo(16, 23); ctx.stroke();
+
+  // Crimson sash & bow
+  ctx.fillStyle = flash ? '#ffffff' : PAL.teto;
+  ctx.fillRect(-10, 4, 20, 6);
+
+  // Head
+  ctx.fillStyle = flash ? '#ffffff' : '#ffe6d5';
+  ctx.strokeStyle = PAL.ink;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.arc(0, -10, 11, 0, TWO_PI); ctx.fill(); ctx.stroke();
+  // Hair bangs
+  ctx.fillStyle = flash ? '#ffffff' : PAL.teto;
+  ctx.beginPath();
+  ctx.arc(0, -12, 11.5, Math.PI, TWO_PI);
+  ctx.lineTo(11, -7);
+  ctx.lineTo(4, -10);
+  ctx.lineTo(0, -5);
+  ctx.lineTo(-5, -10);
+  ctx.lineTo(-11, -7);
+  ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  // Eyes
+  ctx.fillStyle = PAL.teto;
+  ctx.fillRect(-5.5, -10, 3, 4);
+  ctx.fillRect(2.5, -10, 3, 4);
+
+  // Golden baguette baton floating on right
+  ctx.save();
+  ctx.translate(22, -4);
+  ctx.rotate(Math.sin(currentTick * 0.08) * 0.25 + 0.5);
+  ctx.fillStyle = '#e5a445';
+  ctx.strokeStyle = PAL.ink;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.ellipse(0, 0, 13, 4, 0, 0, TWO_PI); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = '#ffdf9e';
+  ctx.beginPath(); ctx.moveTo(-6, -2); ctx.lineTo(-2, 2); ctx.moveTo(2, -2); ctx.lineTo(6, 2); ctx.stroke();
+  ctx.restore();
+
+  ctx.restore();
+}
+
+function renderPlayer() {
+  if (player.invuln > 0 && Math.floor(player.invuln / 4) % 2 === 0) {
+    // Brief blink feedback, still visible at half alpha
+    ctx.save();
+    ctx.globalAlpha = 0.5;
+  } else {
+    ctx.save();
+  }
+  ctx.translate(player.x, player.y);
+
+  // Focus rotating tuning-fork options
+  const optDist = 30 - player.focusBlend * 14;
+  const optY = -4 - player.focusBlend * 18;
+  for (let side = -1; side <= 1; side += 2) {
+    ctx.save();
+    ctx.translate(side * optDist, optY);
+    ctx.rotate(currentTick * 0.09 * side);
+    ctx.strokeStyle = PAL.mikuGlow;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 6, 0, TWO_PI); ctx.stroke();
+    ctx.fillStyle = PAL.miku;
+    ctx.beginPath(); ctx.arc(0, 0, 3, 0, TWO_PI); ctx.fill();
+    ctx.restore();
+  }
+
+  // Flowing Hatsune Miku twin tails
+  const sway = -player.tilt * 6;
+  ctx.fillStyle = PAL.miku;
+  ctx.strokeStyle = PAL.ink;
+  ctx.lineWidth = 1.8;
+  for (let side = -1; side <= 1; side += 2) {
+    ctx.beginPath();
+    ctx.moveTo(side * 8, -10);
+    ctx.quadraticCurveTo(side * 20 + sway, 4, side * 16 + sway * 1.4, 24);
+    ctx.quadraticCurveTo(side * 9 + sway, 14, side * 6, -4);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+  }
+
+  // Skirt / coat
+  ctx.fillStyle = '#1f2836';
+  ctx.beginPath();
+  ctx.moveTo(-8, 0); ctx.lineTo(8, 0); ctx.lineTo(13, 18); ctx.lineTo(-13, 18);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = PAL.miku;
+  ctx.fillRect(-10, 14, 20, 3);
+
+  // Head & hair
+  ctx.fillStyle = '#ffebd9';
+  ctx.beginPath(); ctx.arc(0, -8, 8.5, 0, TWO_PI); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = PAL.miku;
+  ctx.beginPath();
+  ctx.arc(0, -10, 9, Math.PI, TWO_PI);
+  ctx.lineTo(8, -6); ctx.lineTo(-8, -6);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  // Hair ties
+  ctx.fillStyle = PAL.crimson;
+  ctx.fillRect(-11, -13, 4, 5);
+  ctx.fillRect(7, -13, 4, 5);
+
+  // Crisp glowing hitbox indicator (always subtle, bright when focused!)
+  const hbAlpha = 0.25 + player.focusBlend * 0.75;
+  ctx.globalAlpha = hbAlpha;
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = PAL.mikuGlow;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, player.hitbox + 1.5, 0, TWO_PI);
+  ctx.fill(); ctx.stroke();
+  if (player.focusBlend > 0.15) {
+    ctx.rotate(currentTick * 0.06);
+    ctx.strokeStyle = PAL.crimson;
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(-7, -7, 14, 14);
+  }
+  ctx.restore();
+}
+
+function renderPlayerBullets() {
+  for (let i = 0; i < playerBullets.length; i++) {
+    const pb = playerBullets[i];
+    ctx.save();
+    ctx.translate(pb.x, pb.y);
+    if (pb.type === 'beam') {
+      ctx.fillStyle = 'rgba(142, 245, 238, 0.78)';
+      ctx.fillRect(-2.5, -12, 5, 22);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-1, -10, 2, 18);
+    } else if (pb.type === 'note') {
+      ctx.fillStyle = 'rgba(57, 197, 187, 0.85)';
+      ctx.beginPath(); ctx.ellipse(0, 0, 4, 3, -0.3, 0, TWO_PI); ctx.fill();
+      ctx.fillRect(2.5, -9, 1.8, 9);
+    } else {
+      ctx.fillStyle = 'rgba(57, 197, 187, 0.78)';
+      ctx.strokeStyle = PAL.mikuGlow;
+      ctx.lineWidth = 1;
+      ctx.fillRect(-3, -10, 6, 18);
+      ctx.strokeRect(-3, -10, 6, 18);
+    }
+    ctx.restore();
+  }
+}
+
+function renderBullets() {
+  for (let i = 0; i < bullets.length; i++) {
+    const b = bullets[i];
+    const spawnScale = b.age < 6 ? 0.55 + (b.age / 6) * 0.45 : 1.0;
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    if (spawnScale !== 1.0) ctx.scale(spawnScale, spawnScale);
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 1.6;
+
+    if (b.shape === 'orb') {
+      ctx.fillStyle = b.color;
+      ctx.beginPath(); ctx.arc(0, 0, b.visR, 0, TWO_PI); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = b.core;
+      ctx.beginPath(); ctx.arc(0, 0, b.visR * 0.52, 0, TWO_PI); ctx.fill();
+    } else if (b.shape === 'petal') {
+      ctx.rotate(b.angle + Math.PI / 2);
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.moveTo(0, -b.visR * 1.15);
+      ctx.quadraticCurveTo(b.visR * 0.9, -b.visR * 0.2, 0, b.visR * 1.1);
+      ctx.quadraticCurveTo(-b.visR * 0.9, -b.visR * 0.2, 0, -b.visR * 1.15);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.ellipse(0, 0, b.visR * 0.28, b.visR * 0.5, 0, 0, TWO_PI); ctx.fill();
+    } else if (b.shape === 'note') {
+      ctx.fillStyle = b.color;
+      ctx.beginPath(); ctx.ellipse(-1, 2, b.visR * 0.68, b.visR * 0.48, -0.35, 0, TWO_PI); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(-1, 2, b.visR * 0.22, 0, TWO_PI); ctx.fill();
+      ctx.strokeStyle = b.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(b.visR * 0.42, 1); ctx.lineTo(b.visR * 0.42, -b.visR * 1.15);
+      ctx.lineTo(b.visR * 1.15, -b.visR * 0.72);
+      ctx.stroke();
+    } else if (b.shape === 'rice') {
+      ctx.rotate(b.angle);
+      ctx.fillStyle = b.color;
+      ctx.beginPath(); ctx.ellipse(0, 0, b.visR * 1.15, b.visR * 0.48, 0, 0, TWO_PI); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.ellipse(0, 0, b.visR * 0.68, b.visR * 0.22, 0, 0, TWO_PI); ctx.fill();
+    } else if (b.shape === 'kunai') {
+      ctx.rotate(b.angle);
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.moveTo(b.visR * 1.35, 0);
+      ctx.lineTo(-b.visR * 0.7, -b.visR * 0.58);
+      ctx.lineTo(-b.visR * 0.35, 0);
+      ctx.lineTo(-b.visR * 0.7, b.visR * 0.58);
+      ctx.closePath();
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.moveTo(b.visR * 0.85, 0); ctx.lineTo(-b.visR * 0.2, -b.visR * 0.24); ctx.lineTo(-b.visR * 0.2, b.visR * 0.24); ctx.closePath(); ctx.fill();
+    } else if (b.shape === 'gear') {
+      ctx.rotate(b.rot);
+      ctx.fillStyle = b.color;
+      ctx.beginPath(); ctx.arc(0, 0, b.visR, 0, TWO_PI); ctx.fill(); ctx.stroke();
+      for (let t = 0; t < 6; t++) {
+        ctx.save();
+        ctx.rotate((t / 6) * TWO_PI);
+        ctx.fillRect(-2, -b.visR - 2.5, 4, 4);
+        ctx.restore();
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(0, 0, b.visR * 0.44, 0, TWO_PI); ctx.fill();
+    } else if (b.shape === 'baguette') {
+      ctx.rotate(b.rot);
+      ctx.fillStyle = '#e5a445';
+      ctx.beginPath(); ctx.ellipse(0, 0, b.visR * 1.35, b.visR * 0.48, 0, 0, TWO_PI); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = '#fff2d8';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(-4, -2.5); ctx.lineTo(-1, 2.5);
+      ctx.moveTo(2, -2.5);  ctx.lineTo(5, 2.5);
+      ctx.stroke();
+    } else if (b.shape === 'ribbon') {
+      ctx.rotate(b.angle);
+      ctx.fillStyle = b.color;
+      ctx.beginPath(); ctx.ellipse(0, 0, b.visR * 1.25, b.visR * 0.42, 0, 0, TWO_PI); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.ellipse(0, 0, b.visR * 0.6, b.visR * 0.18, 0, 0, TWO_PI); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function renderEffects() {
+  if (bombTimer > 0) {
+    const p = 1 - bombTimer / 85;
+    ctx.save();
+    ctx.strokeStyle = PAL.mikuGlow;
+    ctx.globalAlpha = (1 - p) * 0.9;
+    ctx.lineWidth = 10 * (1 - p) + 2;
+    ctx.beginPath();
+    ctx.arc(bombX, bombY, 20 + p * 520, 0, TWO_PI);
+    ctx.stroke();
+    ctx.strokeStyle = PAL.sakura;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(bombX, bombY, p * 430, 0, TWO_PI);
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (let i = 0; i < particles.length; i++) {
+    const pt = particles[i];
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+    ctx.fillStyle = pt.color;
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size, 0, TWO_PI); ctx.fill();
+    ctx.restore();
+  }
+  for (let i = 0; i < floatTexts.length; i++) {
+    const ft = floatTexts[i];
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
+    ctx.font = 'bold 13px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 3;
+    ctx.strokeText(ft.text, ft.x, ft.y);
+    ctx.fillStyle = ft.color;
+    ctx.fillText(ft.text, ft.x, ft.y);
+    ctx.restore();
+  }
+  if (flashAlpha > 0) {
+    ctx.save();
+    ctx.globalAlpha = flashAlpha;
+    ctx.fillStyle = flashColor;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+}
+
+// --- PORTRAIT DRAWING FOR DIALOGUE ---
+function renderPortrait(x, y, isTeto, active) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.globalAlpha = active ? 1 : 0.42;
+  if (!active) ctx.scale(0.92, 0.92);
+
+  // Portrait frame medallion
+  ctx.fillStyle = isTeto ? '#3b101b' : '#0f3033';
+  ctx.strokeStyle = PAL.gold;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(0, 0, 44, 0, TWO_PI); ctx.fill(); ctx.stroke();
+
+  if (isTeto) {
+    // Teto drills
+    ctx.fillStyle = PAL.teto;
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 2;
+    for (let s = -1; s <= 1; s += 2) {
+      ctx.beginPath();
+      ctx.moveTo(s * 16, -8); ctx.lineTo(s * 34, 4); ctx.lineTo(s * 28, 30); ctx.lineTo(s * 15, 22);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    ctx.fillStyle = '#ffe5d2';
+    ctx.beginPath(); ctx.arc(0, 0, 18, 0, TWO_PI); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.teto;
+    ctx.beginPath(); ctx.arc(0, -4, 19, Math.PI, TWO_PI); ctx.lineTo(18, 2); ctx.lineTo(0, -6); ctx.lineTo(-18, 2); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.teto;
+    ctx.fillRect(-8, 0, 4, 6); ctx.fillRect(4, 0, 4, 6);
+    // Smirk
+    ctx.strokeStyle = PAL.ink; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(2, 10, 5, 0.1, Math.PI * 0.85); ctx.stroke();
+  } else {
+    // Miku twin tails
+    ctx.fillStyle = PAL.miku;
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 2;
+    for (let s = -1; s <= 1; s += 2) {
+      ctx.beginPath();
+      ctx.moveTo(s * 14, -10); ctx.quadraticCurveTo(s * 34, 8, s * 28, 34); ctx.lineTo(s * 14, 24);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    ctx.fillStyle = '#ffebd9';
+    ctx.beginPath(); ctx.arc(0, 0, 18, 0, TWO_PI); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.miku;
+    ctx.beginPath(); ctx.arc(0, -4, 19, Math.PI, TWO_PI); ctx.lineTo(18, 2); ctx.lineTo(0, -5); ctx.lineTo(-18, 2); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = PAL.crimson;
+    ctx.fillRect(-19, -12, 6, 8); ctx.fillRect(13, -12, 6, 8);
+    ctx.fillStyle = PAL.mikuDark;
+    ctx.fillRect(-8, 0, 4, 6); ctx.fillRect(4, 0, 4, 6);
+    ctx.strokeStyle = PAL.ink; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(-4, 11); ctx.lineTo(4, 11); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderDialogue() {
+  const line = dialogueState.lines[dialogueState.lineIndex];
+  if (!line) return;
+  const isTeto = line.speaker === 'Teto';
+
+  renderPortrait(88, H - 208, false, !isTeto);
+  renderPortrait(W - 88, H - 208, true, isTeto);
+
+  // Semi-transparent lacquered dialogue box
+  ctx.save();
+  ctx.fillStyle = 'rgba(20, 9, 22, 0.9)';
+  ctx.strokeStyle = PAL.gold;
+  ctx.lineWidth = 2;
+  ctx.fillRect(20, H - 154, W - 40, 122);
+  ctx.strokeRect(20, H - 154, W - 40, 122);
+
+  // Speaker badge
+  ctx.fillStyle = isTeto ? PAL.teto : PAL.mikuDark;
+  ctx.fillRect(30, H - 168, 126, 22);
+  ctx.strokeStyle = PAL.gold;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(30, H - 168, 126, 22);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 12px Georgia, serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(isTeto ? 'KASANE TETO' : 'HATSUNE MIKU', 40, H - 153);
+
+  // Wrapped dialogue text
+  ctx.fillStyle = PAL.cream;
+  ctx.font = '14px Georgia, serif';
+  const words = line.text.split(' ');
+  let row = '', y = H - 118;
+  for (let i = 0; i < words.length; i++) {
+    const test = row + words[i] + ' ';
+    if (ctx.measureText(test).width > W - 82) {
+      ctx.fillText(row, 40, y);
+      row = words[i] + ' ';
+      y += 22;
+    } else {
+      row = test;
+    }
+  }
+  ctx.fillText(row, 40, y);
+
+  // Progress indicator
+  ctx.fillStyle = PAL.gold;
+  ctx.font = '11px Courier New, monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText((dialogueState.lineIndex + 1) + '/' + dialogueState.lines.length + '  [Z / Space]', W - 32, H - 44);
+  ctx.restore();
+}
+
+function formatTime(ticks) {
+  const sec = Math.floor(ticks / TICK_RATE);
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function renderHUD() {
+  // Top translucent bar
+  ctx.fillStyle = 'rgba(18, 8, 22, 0.78)';
+  ctx.fillRect(0, 0, W, 38);
+  ctx.strokeStyle = 'rgba(242, 193, 93, 0.45)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, 38); ctx.lineTo(W, 38); ctx.stroke();
+
+  // Current Attack / Wave Name
+  ctx.fillStyle = boss.active && boss.isSpell ? PAL.gold : PAL.cream;
+  ctx.font = 'bold 11.5px Georgia, serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(currentAttackName, 10, 15);
+
+  // Timer (Stage time vs nominal 04:50)
+  ctx.fillStyle = '#d8c5b8';
+  ctx.font = '10.5px Courier New, monospace';
+  ctx.fillText('TIME ' + formatTime(stageTime) + '  |  SCORE ' + String(score).padStart(7, '0'), 10, 30);
+
+  // Boss phase pips & Spell Card countdown (ONLY when in boss!)
+  if (boss.active) {
+    // Phase pips remaining
+    const remain = BOSS_PHASES.length - boss.phase;
+    for (let i = 0; i < remain; i++) {
+      const pIdx = boss.phase + i;
+      ctx.fillStyle = BOSS_PHASES[pIdx].type === 'spell' ? PAL.gold : PAL.crimson;
+      ctx.strokeStyle = PAL.ink;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(W - 14 - i * 13, 12, 4.5, 0, TWO_PI);
+      ctx.fill(); ctx.stroke();
+    }
+    // Countdown seconds
+    const remSec = Math.max(0, (boss.phaseDuration - boss.timer) / TICK_RATE);
+    ctx.fillStyle = remSec < 6 ? PAL.crimson : PAL.gold;
+    ctx.font = 'bold 13px Courier New, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(remSec.toFixed(1) + 's', W - 10, 31);
+
+    // Boss HP Bar
+    const barW = W - 24;
+    const hpRatio = Math.max(0, boss.hp / boss.maxHp);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(12, 44, barW, 8);
+    ctx.fillStyle = boss.isSpell ? PAL.gold : PAL.crimson;
+    ctx.fillRect(12, 44, barW * hpRatio, 8);
+    ctx.strokeStyle = PAL.gold;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(12, 44, barW, 8);
+  }
+
+  // Bottom HUD strip (Lives, Bombs, Graze, Keys)
+  ctx.fillStyle = 'rgba(18, 8, 22, 0.74)';
+  ctx.fillRect(0, H - 26, W, 26);
+  ctx.strokeStyle = 'rgba(242, 193, 93, 0.32)';
+  ctx.beginPath(); ctx.moveTo(0, H - 26); ctx.lineTo(W, H - 26); ctx.stroke();
+
+  // Lives icons
+  ctx.fillStyle = PAL.mikuGlow;
+  ctx.font = '10px Courier New, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('LIVES:', 8, H - 9);
+  for (let i = 0; i < player.lives; i++) {
+    ctx.fillStyle = PAL.miku;
+    ctx.beginPath(); ctx.arc(54 + i * 13, H - 12, 4.2, 0, TWO_PI); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(53 + i * 13, H - 13, 1.5, 0, TWO_PI); ctx.fill();
+  }
+  // Bombs icons
+  ctx.fillStyle = PAL.sakura;
+  ctx.fillText('BOMB:', 118, H - 9);
+  for (let i = 0; i < bombs; i++) {
+    ctx.fillStyle = PAL.gold;
+    ctx.fillRect(154 + i * 12, H - 16, 7, 7);
+  }
+  ctx.fillStyle = '#d8c5b8';
+  ctx.textAlign = 'right';
+  ctx.fillText('GRAZE ' + graze + '  |  [Arrows/WASD] [Z] [Shift] [X] [P] [M]', W - 8, H - 9);
+
+  // Stage Title Banner (fades out after opening 3.5s)
+  if (bannerTimer > 0) {
+    const a = bannerTimer > 170 ? (210 - bannerTimer) / 40 : Math.min(1, bannerTimer / 50);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(18, 8, 22, 0.68)';
+    ctx.fillRect(0, 210, W, 68);
+    ctx.strokeStyle = PAL.gold;
+    ctx.beginPath(); ctx.moveTo(0, 210); ctx.lineTo(W, 210); ctx.moveTo(0, 278); ctx.lineTo(W, 278); ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = PAL.gold;
+    ctx.font = 'bold 18px Georgia, serif';
+    ctx.fillText(bannerText, W / 2, 238);
+    ctx.fillStyle = PAL.sakuraPale;
+    ctx.font = '12px Georgia, serif';
+    ctx.fillText(bannerSub, W / 2, 260);
+    ctx.restore();
+  }
+
+  // Spell Card Declaration Banner
+  if (spellCardBanner.timer > 0 && spellCardBanner.type === 'spell') {
+    const a = Math.min(1, spellCardBanner.timer / 30);
+    ctx.save();
+    ctx.globalAlpha = a * 0.92;
+    ctx.fillStyle = 'rgba(42, 12, 24, 0.78)';
+    ctx.fillRect(24, 62, W - 48, 26);
+    ctx.strokeStyle = PAL.gold;
+    ctx.strokeRect(24, 62, W - 48, 26);
+    ctx.fillStyle = PAL.gold;
+    ctx.font = 'bold 12px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('✦  ' + spellCardBanner.text + '  ✦', W / 2, 79);
+    ctx.restore();
+  }
+
+  // Pause overlay
+  if (isPaused && gameState === 'playing') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(10, 4, 14, 0.68)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = PAL.gold;
+    ctx.font = 'bold 28px Georgia, serif';
+    ctx.fillText('PAUSED', W / 2, H / 2 - 12);
+    ctx.fillStyle = PAL.cream;
+    ctx.font = '13px Courier New, monospace';
+    ctx.fillText('Press P to Resume  |  Press R to Restart', W / 2, H / 2 + 22);
+    ctx.restore();
+  }
+
+  // Game Over / Stage Cleared overlays
+  if (gameState === 'gameover' || gameState === 'cleared') {
+    const cleared = gameState === 'cleared';
+    ctx.save();
+    ctx.fillStyle = 'rgba(12, 5, 16, 0.84)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = cleared ? PAL.gold : PAL.crimson;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(36, 178, W - 72, 270);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = cleared ? PAL.gold : PAL.crimson;
+    ctx.font = 'bold 34px Georgia, serif';
+    ctx.fillText(cleared ? 'STAGE CLEARED' : 'GAME OVER', W / 2, 232);
+
+    ctx.fillStyle = PAL.sakuraPale;
+    ctx.font = '13px Georgia, serif';
+    ctx.fillText(cleared ? 'Harmony restored to the Imperial Sakura Promenade!' : 'The opera curtain fell before the encore.', W / 2, 260);
+
+    ctx.fillStyle = PAL.cream;
+    ctx.font = '14px Courier New, monospace';
+    ctx.fillText('FINAL SCORE : ' + String(score).padStart(8, '0'), W / 2, 304);
+    ctx.fillText('GRAZE       : ' + graze, W / 2, 328);
+    ctx.fillText('STAGE TIME  : ' + formatTime(stageTime), W / 2, 352);
+    ctx.fillText('LIVES LEFT  : ' + player.lives, W / 2, 376);
+
+    ctx.fillStyle = PAL.mikuGlow;
+    ctx.font = 'bold 13px Courier New, monospace';
+    ctx.fillText('Refresh browser or press R to play again', W / 2, 418);
+    ctx.restore();
+  }
+}
+
+// --- MAIN RENDER (REQUIRED ENTRY POINT) ---
+function render() {
+  ctx.save();
+  if (shakeTimer > 0) {
+    const sx = Math.sin(currentTick * 1.9) * shakeAmp * (shakeTimer / 22);
+    const sy = Math.cos(currentTick * 2.3) * shakeAmp * (shakeTimer / 22);
+    ctx.translate(sx, sy);
+  }
+
+  renderBackground();
+  renderBossMagicCircle();
+  renderPlayerBullets();
+  for (let i = 0; i < entities.length; i++) renderEnemy(entities[i]);
+  renderBoss();
+  renderPlayer();
+  renderBullets();
+  renderEffects();
+  if (dialogueState.active) renderDialogue();
+  renderHUD();
+
+  ctx.restore();
+}
+
+// --- INITIALIZE ---
+initBackground();
+
+// --- CORE LOOP (DO NOT MODIFY) ---
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const delta = timestamp - lastTime;
+  lastTime = timestamp;
+  accumulator += delta;
+
+  while (accumulator >= TICK_MS) {
+    update();
+    accumulator -= TICK_MS;
+  }
+
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
