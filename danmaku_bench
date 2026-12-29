@@ -175,6 +175,12 @@ requestAnimationFrame(loop);
 - Clear "GAME OVER" and "STAGE CLEARED" states with instructions to refresh.
 - Include basic procedural audio via Web Audio API triggered appropriately.
 
+**LEVEL DESIGN**
+- Level design is an art, treat it as such
+- Having lots of bullets onscreen that are far from the player or don't directly hamper the player, especially in boss phases, makes it seem more fun/artistic usually.
+- Using more bullets that are kinda the same "attack", eg a stream of bullets in some pattern instead of just directly aimed.
+- Patterns are an art, make sure that screenshots of the game look cool.
+- Bullets moving in "disjoint" paths, or having a bullet turn into another bullet with a different movement, is generally interesting.
 
 GRADING (context for you — do not output scores yourself)
 
