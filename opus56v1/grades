@@ -1,0 +1,49 @@
+1. Stage difficulty: enemy waves and bullet patterns match stage-4 difficulty and ramp sensibly. Penalize sections which do not threaten the player, and consistently undodgeable sections(usually due to uncoordinated attacks).
+1: 6/10 a little easy but fine for a first wave
+2: 8/10 maybe a little easy but very close
+3: 4/10 quite easy
+4: 4/10 once a couple columns are deleted it becomes very easy
+5: 6/10 navigating can be a bit tricky
+6: 2/10 very easy
+7: 8/10 needs strategy
+8: 4/10 pretty easy
+9: 4/10
+10: 6/10
+2. Stage creativity: spawns and patterns create interesting dodging decisions and varied movement restriction. Penalize repetitive, generic waves. Penalized for any discontinuities in existence or motion.
+1: 4/10 pretty standard, flower was cool
+2: 9/10 yeah very creative
+3: 6/10 having side enemies with blanket patterns is good idea
+4: 8/10 has interesting strategy to playing
+5: 6/10 enemies dont really do enough
+6: 2/10 pretty much slop
+7: 7/10 is on the edge of being slop but actually balances needing to dodge and defeat enemies, so good.
+8: 3/10 basically just slop shooting
+9: 4/10 close to slop but curving bullets helps it a little
+10: 8/10 restriction is pretty good, but the cannonball part is very simples
+3. Boss difficulty: boss patterns are difficult but fair, with learnable strategies. Penalize trivial patterns and patterns with little or no available dodge.
+1: 5/10 closer to a stage 1 or 2 boss pattern difficulty
+2: 5/10 interesting mechanic but still kinda easy
+3: 6/10 the falling ones seem to be placed well to obstruct dodging, but still a bit easy
+4: 2/10 the top of the screen is safe, the guillotines do not collide with player
+5: 8/10 STOP BOUNCING BULLETS. Wanted to create more challenge anyway for a laugh? We had a tool for that: It was called spawning more bullets. Look at what level designers have been demanding your Respect for all this time, with all the graphics and engines we built for them. They have played us for absolute fools.
+6: 5/10 the interleaving circles are pretty good, but the rest is honestly too easy
+4. Boss rhythm: spell cards feel dance-like with readable phase structure and non-repetitive strategies. Penalize constant-pressure spells with no breathers.
+1: 6/10 constant is fine, moving works fine here
+2: 8/10 cant really get to shoot the boss often, but its designed more as a "just survive" pattern so thats fine, interesting 
+dodging.
+3: 6/10 same as 1
+4: 5/10 I think would be good or a bit rushed if well implemented
+5: 6/10 constant pressure and pretty finnicky.
+6: 7/10 better than the rest at leaving boss damage times
+5. Boss creativity: patterns are visually and mechanically interesting, coherent, and distinct. Movement constrained without being cut off. Penalize incoherent or generic bullet spam. Penalize patterns that just require repetitive micrododging. Penalized for any unexplainable discontinuities in existence or motion.
+1: 5/10 good enough for a nonspell
+2: 8/10 very cool, was not expecting the second hand to show up and that saved it since I didnt really need to engage 
+with the level otherwise
+3: 6/10 a bit better than 1 due to the falling flowers or whatever but still pretty generic
+4: 8/10 good idea but not implemented well
+5: 4/10 other than mirrors is basically fan spam.
+6: 5/10 still pretty ordinary, stepping bullets werent integrated properly.
+6. Media & Gameplay: Visuals are distinctive and interesting to look at. Music sounds good and fits the level. UI and player state is clear. Penalize for low detail or generic visuals. Penalize for unclear or unforgiving hitboxes.
+Music is good, seemed dynamic and based on what was going on.
+Graphics were a bit meh, the vector graphic style is very overused. Doing stained glass is fine but you need to use a better substrate.
+6/10

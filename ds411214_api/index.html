@@ -1,0 +1,3473 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Matryoshka - Danmaku Benchmark</title>
+<style>
+  body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { background: #0a0a1a; image-rendering: pixelated; box-shadow: 0 0 20px rgba(0, 255, 255, 0.2); }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640"></canvas>
+<script>
+// ===========================================================================
+//  MATRYOSHKA  --  "Inner Layer / Outer Shell"
+//  A Touhou-style danmaku stage built on the danmaku_bench base engine.
+//  Setting  : the nested doll-world of the vocal-synth song "Matryoshka"
+//             (Neru, 2012 -- Hatsune Miku / GUMI).  Every layer of the world
+//             is a doll, and every doll contains a smaller one.
+//  Player   : GUMI (Megpoid) -- the diver, green hair, amber goggles; she
+//             carries two little matryoshka "options" that keep time with her.
+//  Boss     : Hatsune Miku as the OUTER DOLL -- a matryoshka-shelled idol with
+//             teal twin-tails, who opens one shell per spell card.
+//  Motifs   : matryoshka dolls, gramophones, sewing spools and threads, mirror
+//             frames, music notes, star sparkles, nested rings.
+// ===========================================================================
+//  SEED: 42
+//  All gameplay randomness comes from the engine PRNG `rng` (seeded 42).
+//  Not one call to the browser's random source anywhere: physics, spawning
+//  and every pattern read `currentTick` / `stageTime` only, so the same seed
+//  plus the same inputs always produces the same run.
+//
+//  CONTROLS
+//    Arrows / WASD ........ move
+//    Z / Space ............ shoot (hold)
+//    Shift ................ focus: slow movement, tight strong shots and a
+//                           clearly drawn hitbox reticle
+//    P .................... pause / resume (also suspends the audio context)
+//    M .................... mute / unmute
+//    Z / Space / Enter .... advance dialogue, confirm on title / over screens
+//    R .................... restart after GAME OVER or STAGE CLEARED
+//
+//  STAGE STRUCTURE  (level clock = stageTime, 60 ticks/sec, dialogue excluded)
+//    00000-07200 (0:00-2:00)  STAGE  -- 10 waves x 720 ticks
+//        0-720    W1  First Layer ....... five red dolls, aimed 3-way fans
+//      720-1440   W2  Gramophone Row ... 3 gramophones, counter-rotating spirals
+//     1440-2160   W3  Thread Curtains .. spools + dolls; needle lanes
+//     2160-2880   W4  Mirror Twins ..... side sweepers, opposed rice fans
+//     2880-3600   W5  Bouncing Shells .. wall-bouncing dolls + spiral top
+//     3600-4320   W6  Carousel ......... orbiting ring of dolls, rotating fans
+//     4320-5040   W7  Spiral Loom ...... sweeping spiral arms + aimed rice
+//     5040-5760   W8  Nest Unfolding ... columns of small dolls + gramophone
+//     5760-6480   W9  Crossed Threads .. X-shaped needle curtains, moving gap
+//     6480-7200   W10 Matryoshka Gate .. full mixed finale
+//    07200            DIALOGUE -- 10 lines, GUMI vs MIKU.  The level clock is
+//                     frozen (the base engine returns before stageTime++ while
+//                     dialogueState.active), so dialogue costs no level time.
+//                     Lines type on, Z/Space/Enter advances, and each line
+//                     auto-advances a moment after it finishes typing so the
+//                     scene can never stall or be skipped by accident.
+//    07200-18000 (2:00-5:00) BOSS -- exactly 6 attacks, 10800 ticks total,
+//                     order Nonspell / Spell / Nonspell / Spell / Nonspell /
+//                     Spell.  Each attack owns its own HP bar and countdown:
+//        07200-08700  A1  Nonspell  "Layered Shells"        (NS, 1500 t)
+//        08700-10800  A2  Spell     "Nested Doll Spiral"    (S , 2100 t)
+//        10800-12300  A3  Nonspell  "Spool Tension"         (NS, 1500 t)
+//        12300-14400  A4  Spell     "Mirror Dolls: Pas de Deux" (S, 2100 t)
+//        14400-15900  A5  Nonspell  "Gramophone Overload"   (NS, 1500 t)
+//        15900-18000  A6  Spell     "All Layers Open"       (S , 2100 t)
+//                     An attack ends when its HP is emptied OR its countdown
+//                     reaches zero, so a full run is 18,000 ticks (5:00) when
+//                     the player survives to the timers and ~16,400-17,600
+//                     when every shell is actually broken open.
+//
+//  LIVES     : 4 (a shell or wave costs one; GAME OVER offers Z to continue)
+//
+//  MEDIA     : every sprite, background tile, glyph and sound is generated at
+//              boot in this file (pixel rasteriser + Web Audio) -- the page
+//              makes no network requests and needs no external asset.
+// ===========================================================================
+// --- DETERMINISM & CORE ---
+const SEED = 42;
+class PRNG {
+  constructor(seed) { this.state = seed; }
+  next() {
+    this.state = (this.state + 0x6D2B79F5) | 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  range(min, max) { return min + this.next() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+const rng = new PRNG(SEED);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TICK_RATE = 60;
+const TICK_MS = 1000 / TICK_RATE;
+let lastTime = 0, accumulator = 0, currentTick = 0, isPaused = false;
+
+// --- INPUT ---
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if(e.key.toLowerCase() === 'p') isPaused = !isPaused;
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = true;
+});
+window.addEventListener('keyup', e => {
+  keys[e.key.toLowerCase()] = false;
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = false;
+});
+// --- GAME STATE ---
+let entities = [];
+let bullets = [];
+let player = { x: 240, y: 550, r: 3, hitbox: 2.5, speed: 4.5, focusSpeed: 2.0, lives: 3, invuln: 0, shootCooldown: 0 };
+let boss = { x: 240, y: 120, r: 24, hp: 0, maxHp: 0, phase: 0, timer: 0, active: false };
+let stageTime = 0; // in ticks
+let currentAttackName = "Stage Start";
+let dialogueState = { active: false, lineIndex: 0, timer: 0, lines: [] };
+
+// --- (added) BOOKKEEPING FOR THE STAGE ABOVE ---
+// The base objects keep their original fields; the extras below only add data.
+const VIEW_W = 480, VIEW_H = 640;
+const STAGE_LEN = 7200;     // stage clock 0..7200   (2:00)
+const BOSS_START = 7200;     // dialogue ends, boss begins
+const BOSS_LEN = 10800;    // boss clock 7200..18000 (3:00)
+const LEVEL_LEN = 18000;   // 5:00 total gameplay time
+const PLAYER_TOP = 76, PLAYER_BOT = 584, PLAYER_LEFT = 12, PLAYER_RIGHT = 468;
+
+let shots = [];       // player projectiles
+let sparks = [];       // cosmetic particles (never read by gameplay)
+let rings = [];       // cosmetic shockwaves
+let score = 0, grazeCount = 0, graze = 0;
+let gameState = 'title';   // title | stage | dialogue | boss | clear | over
+let waveIndex = 0, waveClock = 0, waveName = 'First Layer';
+let attackIndex = 0, attackClock = 0, attackDecl = 0;
+let bossMirror = { x: 240, y: 120, on: false, alpha: 1, dir: 1 };   // A4 second image
+let bossDrag = 0;          // cosmetic: boss hit flash
+let playerShotClock = 0;
+let playerFocus = false;
+let screenShake = 0;
+let deathClock = 0;
+let clearClock = 0;
+let bannerText = '', bannerTimer = 0, bannerKind = 0;
+let musicTrack = 'none';
+let frameCount = 0;
+let godMode = false;       // test hook only -- set by tools, never by gameplay
+let autoShoot = false;     // test hook only
+let hitFlash = 0;
+let lastHitReason = '';
+let lastHitType = '';
+let lastHitAt = '';
+let deathCount = 0;
+let stageEvents = [];
+// --- AUDIO CONTEXT (Procedural Music) ---
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+window.addEventListener('keydown', initAudio, { once: true });
+
+// --- COLLISION ---
+function circleCollide(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return (dx*dx + dy*dy) < ((a.r || a.hitbox) + (b.r || b.hitbox)) ** 2;
+}
+// ===========================================================================
+//  UTIL: maths, colour, hard-edged pixel rasteriser, 5x7 pixel font
+//  Nothing here reads the clock or rng, so it is safe to call from render().
+// ===========================================================================
+const TAU = Math.PI * 2;
+const PI = Math.PI;
+
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function smoothstep(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+function sign(v) { return v < 0 ? -1 : (v > 0 ? 1 : 0); }
+// shortest signed angle difference a->b
+function angDelta(a, b) { let d = (b - a) % TAU; if (d > PI) d -= TAU; if (d < -PI) d += TAU; return d; }
+// decorative hash (no gameplay randomness; pure function of its arguments)
+function dhash(n) {
+  n = (n | 0) ^ 0x9e3779b9;
+  n = Math.imul(n ^ (n >>> 16), 0x21f0aaad);
+  n = Math.imul(n ^ (n >>> 15), 0x735a2d97);
+  return ((n ^ (n >>> 15)) >>> 0) / 4294967296;
+}
+
+// hard-edged filled disc drawn from horizontal spans (no canvas antialiasing)
+function glowDisc(g, x, y, r, col, alpha) {
+  g.fillStyle = css(col, alpha);
+  const x0 = Math.round(x), y0 = Math.round(y);
+  const rr = r * r;
+  for (let dy = -r; dy <= r; dy++) {
+    const hw = Math.sqrt(Math.max(0, rr - dy * dy));
+    if (hw < 1) continue;
+    g.fillRect(Math.round(x0 - hw), y0 + dy, Math.round(hw * 2), 1);
+  }
+}
+
+// ---- colour ----
+function C(hex) {
+  const v = parseInt(hex.slice(1), 16);
+  return [(v >> 16) & 255, (v >> 8) & 255, v & 255, 255];
+}
+function CA(hex, a) { const c = C(hex); c[3] = Math.round(a * 255); return c; }
+function css(c, a) {
+  const al = a === undefined ? c[3] / 255 : c[3] / 255 * a;
+  return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + al.toFixed(3) + ')';
+}
+
+// ---- palette (one shared palette so every sprite sits in the same style) ----
+const PAL = {
+  ink: C('#140d20'), ink2: C('#2a1a3f'), ink3: C('#3d2a55'),
+  n0: C('#0d0818'), n1: C('#150e26'), n2: C('#1e1436'), n3: C('#281b46'), n4: C('#352560'),
+  teal: C('#39c5bb'), tealL: C('#8ff4e8'), tealD: C('#1f7d78'), tealDD: C('#10504f'),
+  mint: C('#a4f06a'), mintL: C('#d6ffab'), mintD: C('#65ba36'), mintDD: C('#3b7a22'),
+  pink: C('#ff5f7e'), pinkL: C('#ffb3c4'), pinkD: C('#c22b52'), pinkDD: C('#8a1a3a'),
+  gold: C('#ffd75e'), goldL: C('#fff3b0'), goldD: C('#c8912a'), goldDD: C('#8a5f14'),
+  orange: C('#ff9a3c'), orangeD: C('#c25f18'), orangeL: C('#ffd0a0'),
+  violet: C('#9b6bff'), violetL: C('#c8aaff'), violetD: C('#5a34b8'), violetDD: C('#3a1f7a'),
+  cream: C('#fff3d6'), white: C('#ffffff'), grey: C('#b9b3d6'), greyD: C('#6f6892'),
+  blue: C('#6fb7ff'), blueL: C('#c8e6ff'), blueD: C('#2f6fd0'),
+  red: C('#ff4a4a'), redL: C('#ffb0a0'), redD: C('#a81f2c'),
+  skin: C('#ffd9b0'), skinD: C('#e0a279'), skinL: C('#fff0dc'),
+  lime: C('#c9ff5e'), cyan: C('#7ff2ff'),
+  magenta: C('#ff4fd8'), magentaL: C('#ffc2f4'),
+  wood: C('#a35a2e'), woodD: C('#6e3a1c'), woodL: C('#d0874a'),
+  steel: C('#dfe6f2'), steelD: C('#8f99b4'),
+  rim: C('#ffe9f2'),          // bright rim used to outline enemy bullets
+  rimD: C('#2b3a6b'),         // dark rim for the player's own shots
+};
+
+// ===========================================================================
+//  PIXEL RASTERISER
+//  Every sprite is a {w,h,d} buffer of RGBA bytes painted with hard-edged
+//  primitives, then blitted to an offscreen canvas once at boot.  No canvas
+//  antialiasing is ever involved, so the whole game shares one crisp pixel
+//  style.
+// ===========================================================================
+function mkArt(w, h) { return { w: w, h: h, d: new Uint8ClampedArray(w * h * 4) }; }
+
+function aSet(a, x, y, c) {
+  x = x | 0; y = y | 0;
+  if (x < 0 || y < 0 || x >= a.w || y >= a.h) return;
+  const i = (y * a.w + x) * 4;
+  if (c[3] === 255) { a.d[i] = c[0]; a.d[i + 1] = c[1]; a.d[i + 2] = c[2]; a.d[i + 3] = 255; }
+  else {
+    const sa = c[3] / 255, da = a.d[i + 3] / 255;
+    const oa = sa + da * (1 - sa);
+    if (oa <= 0) return;
+    a.d[i] = (c[0] * sa + a.d[i] * da * (1 - sa)) / oa;
+    a.d[i + 1] = (c[1] * sa + a.d[i + 1] * da * (1 - sa)) / oa;
+    a.d[i + 2] = (c[2] * sa + a.d[i + 2] * da * (1 - sa)) / oa;
+    a.d[i + 3] = oa * 255;
+  }
+}
+function aGetA(a, x, y) {
+  if (x < 0 || y < 0 || x >= a.w || y >= a.h) return 0;
+  return a.d[(y * a.w + x) * 4 + 3];
+}
+function aRect(a, x, y, w, h, c) {
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) aSet(a, x + i, y + j, c);
+}
+function aSpan(a, y, x0, x1, c) { for (let x = x0; x <= x1; x++) aSet(a, x, y, c); }
+function aEllipse(a, cx, cy, rx, ry, c) {
+  if (rx <= 0 || ry <= 0) return;
+  const y0 = Math.ceil(cy - ry), y1 = Math.floor(cy + ry);
+  for (let y = y0; y <= y1; y++) {
+    const t = (y - cy) / ry;
+    const s = 1 - t * t;
+    if (s < 0) continue;
+    const hw = rx * Math.sqrt(s);
+    aSpan(a, y, Math.round(cx - hw), Math.round(cx + hw), c);
+  }
+}
+function aEllipseO(a, cx, cy, rx, ry, c, th) {
+  th = th || 1;
+  const y0 = Math.ceil(cy - ry), y1 = Math.floor(cy + ry);
+  for (let y = y0; y <= y1; y++) {
+    const t = (y - cy) / ry;
+    const s = 1 - t * t;
+    if (s < 0) continue;
+    const hw = rx * Math.sqrt(s);
+    aSet(a, Math.round(cx - hw), y, c); aSet(a, Math.round(cx + hw), y, c);
+    if (th > 1) {
+      for (let k = 1; k < th; k++) {
+        const hw2 = (rx - k) * Math.sqrt(Math.max(0, 1 - ((y - cy) / Math.max(1, ry - k)) ** 2));
+        aSet(a, Math.round(cx - hw2), y, c); aSet(a, Math.round(cx + hw2), y, c);
+      }
+    }
+  }
+}
+function aLine(a, x0, y0, x1, y1, c, th) {
+  th = th || 1;
+  let dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+  let sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  let err = dx - dy, x = Math.round(x0), y = Math.round(y0);
+  let guard = 0;
+  while (guard++ < 4000) {
+    if (th <= 1) aSet(a, x, y, c); else aEllipse(a, x, y, th / 2, th / 2, c);
+    if (x === Math.round(x1) && y === Math.round(y1)) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) { err -= dy; x += sx; }
+    if (e2 < dx) { err += dx; y += sy; }
+  }
+}
+// thick curved stroke through points
+function aPath(a, pts, c, th) {
+  for (let i = 0; i + 1 < pts.length; i++) aLine(a, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], c, th);
+}
+// add a 1px ink silhouette outline around everything already drawn
+function aOutline(a, c) {
+  const src = a.d.slice();
+  const op = (x, y) => (x < 0 || y < 0 || x >= a.w || y >= a.h) ? 0 : src[(y * a.w + x) * 4 + 3];
+  for (let y = 0; y < a.h; y++) for (let x = 0; x < a.w; x++) {
+    if (op(x, y) > 0) continue;
+    if (op(x - 1, y) > 200 || op(x + 1, y) > 200 || op(x, y - 1) > 200 || op(x, y + 1) > 200) aSet(a, x, y, c);
+  }
+}
+// vertical gradient over already-opaque pixels (keeps alpha)
+function aShadeDown(a, y0, y1, c, a0, a1) {
+  for (let y = y0; y <= y1; y++) {
+    const t = (y - y0) / Math.max(1, y1 - y0);
+    const al = lerp(a0, a1, t);
+    for (let x = 0; x < a.w; x++) {
+      if (aGetA(a, x, y) < 200) continue;
+      const cc = [c[0], c[1], c[2], Math.round(al * 255)];
+      const i = (y * a.w + x) * 4;
+      const sa = cc[3] / 255;
+      a.d[i] = lerp(a.d[i], cc[0], sa);
+      a.d[i + 1] = lerp(a.d[i + 1], cc[1], sa);
+      a.d[i + 2] = lerp(a.d[i + 2], cc[2], sa);
+    }
+  }
+}
+// copy src into dst at dx,dy with horizontal flip option
+function aBlit(dst, src, dx, dy, flip) {
+  for (let y = 0; y < src.h; y++) for (let x = 0; x < src.w; x++) {
+    const i = (y * src.w + x) * 4;
+    const al = src.d[i + 3];
+    if (!al) continue;
+    const sx = flip ? src.w - 1 - x : x;
+    aSet(dst, dx + sx, dy + y, [src.d[i], src.d[i + 1], src.d[i + 2], al]);
+  }
+}
+
+// ===========================================================================
+//  5x7 PIXEL FONT  (rows are 5-bit numbers stored as one base32 char each)
+//  digits 0-9 = 0..9, a..v = 10..31
+// ===========================================================================
+const FONT5 = {
+  'A': 'ehhvhhh', 'B': 'uhhuhhu', 'C': 'fgggggf', 'D': 'sihhhio', 'E': 'vgguggv',
+  'F': 'vgguggg', 'G': 'fggnhhf', 'H': 'hhhvhhh', 'I': 'v44444v', 'J': '722222i',
+  'K': 'hikokih', 'L': 'ggggggv', 'M': 'hrlhhhh', 'N': 'hplljhh', 'O': 'ehhhhhe',
+  'P': 'uhhuggg', 'Q': 'ehhhlid', 'R': 'uhhukih', 'S': 'fgge11u', 'T': 'v444444',
+  'U': 'hhhhhhe', 'V': 'hhhhha4', 'W': 'hhhhlrh', 'X': 'hha4ahh', 'Y': 'hha4444',
+  'Z': 'v1248gv',
+  '0': 'ehjlphe', '1': '4c4444e', '2': 'eh168gv', '3': 'u11e11u', '4': '26aiv22',
+  '5': 'vgu11he', '6': '68guhhe', '7': 'v124444', '8': 'ehhehhe', '9': 'ehhf12c',
+  ' ': '0000000', '.': '00000cc', ',': '0000cc8', ':': '0cc0cc0', '-': '000e000',
+  '/': '11248gg', '!': '4444404', '?': 'eh16404', "'": '4400000', '+': '044v440',
+  '%': 'hi2489h', '(': '2488842', ')': '8422248', '>': 'g84248g', '<': '1248421',
+  '=': '00v0v00', '*': '0level0', '_': '000000v', '[': 'e88888e', ']': 'e22222e',
+  '"': '4400000', '^': '4860000', '~': '000epe0', '@': 'ehla5le', '$': 'e9vev9e',
+  '&': 'eg8a9ak', '#': 'aavavva', '|': '4444444',
+};
+// pre-compute horizontal runs for each glyph: [[row, x0, len], ...]
+const FONT_RUNS = {};
+(function buildFontRuns() {
+  for (const ch in FONT5) {
+    const g = FONT5[ch];
+    const runs = [];
+    for (let r = 0; r < 7; r++) {
+      const bits = parseInt(g[r], 32);
+      let x = 0;
+      while (x < 5) {
+        if ((bits >> (4 - x)) & 1) {
+          let len = 1;
+          while (x + len < 5 && ((bits >> (4 - (x + len))) & 1)) len++;
+          runs.push([r, x, len]);
+          x += len;
+        } else x++;
+      }
+    }
+    FONT_RUNS[ch] = runs;
+  }
+})();
+const FONTW = 5, FONTH = 7, FONTADV = 6;
+
+function textWidth(str, scale) { scale = scale || 1; return str.length * FONTADV * scale - scale; }
+function drawText(g, str, x, y, color, scale, shadow, alpha) {
+  scale = scale || 1;
+  str = String(str).toUpperCase();
+  let cx = Math.round(x);
+  const cy = Math.round(y);
+  const shA = (alpha === undefined ? 1 : alpha) * 0.72;
+  if (shadow !== false && shA > 0.01) {
+    g.fillStyle = 'rgba(8,4,16,' + shA.toFixed(3) + ')';
+    let sx = cx;
+    for (let i = 0; i < str.length; i++) {
+      const runs = FONT_RUNS[str[i]] || FONT_RUNS['?'];
+      for (let k = 0; k < runs.length; k++) {
+        const run = runs[k];
+        g.fillRect(sx + (run[1] + 1) * scale, cy + (run[0] + 1) * scale, run[2] * scale, scale);
+      }
+      sx += FONTADV * scale;
+    }
+  }
+  g.fillStyle = color;
+  for (let i = 0; i < str.length; i++) {
+    const runs = FONT_RUNS[str[i]] || FONT_RUNS['?'];
+    for (let k = 0; k < runs.length; k++) {
+      const run = runs[k];
+      g.fillRect(cx + run[1] * scale, cy + run[0] * scale, run[2] * scale, scale);
+    }
+    cx += FONTADV * scale;
+  }
+}
+function drawTextC(g, str, cxp, y, color, scale, shadow, alpha) {
+  scale = scale || 1;
+  drawText(g, str, cxp - textWidth(String(str), scale) / 2, y, color, scale, shadow, alpha);
+}
+function drawTextR(g, str, rx, y, color, scale, shadow, alpha) {
+  scale = scale || 1;
+  drawText(g, str, rx - textWidth(String(str), scale), y, color, scale, shadow, alpha);
+}
+// ===========================================================================
+//  PIXEL ART  --  every sprite in the game, authored in "logical" pixels and
+//  upscaled x2 so the whole picture shares one chunky pixel style.
+//  Palette roles (kept strict so colour means something):
+//    cyan / mint / cream ... the PLAYER and everything she owns
+//    pink / orange / gold / violet / teal ... enemies, the boss, her bullets
+//  Enemy bullets get a pale `rim` outline so they pop off a dark playfield;
+//  the player's own shots are thin cyan with a dark rim.
+//  No DOM here: buildSprites() returns {name:{w,h,d}} RGBA buffers, which
+//  16_sprites.js bakes to canvases at boot.
+// ===========================================================================
+
+// --- shape helpers ---------------------------------------------------------
+function aScale(a, k) {
+  const o = mkArt(a.w * k, a.h * k);
+  for (let y = 0; y < a.h; y++) for (let x = 0; x < a.w; x++) {
+    const i = (y * a.w + x) * 4;
+    if (a.d[i + 3] === 0) continue;
+    const c = [a.d[i], a.d[i + 1], a.d[i + 2], a.d[i + 3]];
+    for (let j = 0; j < k; j++) for (let i2 = 0; i2 < k; i2++) aSet(o, x * k + i2, y * k + j, c);
+  }
+  return o;
+}
+// filled egg: widens from wTop at yTop to wBot at yBot, rounded base
+function aEgg(a, cx, yTop, yBot, wTop, wBot, c) {
+  const n = Math.max(1, yBot - yTop);
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    let w = lerp(wTop, wBot, Math.pow(t, 0.62));
+    const cut = Math.max(0, t - 0.80) / 0.20;
+    w *= Math.sqrt(Math.max(0, 1 - cut * cut));
+    if (w > 0.4) aSpan(a, yTop + i, Math.round(cx - w), Math.round(cx + w), c);
+  }
+}
+function aRRect(a, x, y, w, h, r, c) {
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const dx = Math.min(i, w - 1 - i), dy = Math.min(j, h - 1 - j);
+    if (dx < r && dy < r) {
+      const ddx = r - dx, ddy = r - dy;
+      if (ddx * ddx + ddy * ddy > r * r + 0.5) continue;
+    }
+    aSet(a, x + i, y + j, c);
+  }
+}
+function aStar(a, cx, cy, rOut, rIn, points, c, rot) {
+  rot = rot || 0;
+  const pts = [];
+  for (let i = 0; i < points * 2; i++) {
+    const ang = rot + i * PI / points;
+    const rr = (i % 2 === 0) ? rOut : rIn;
+    pts.push([cx + Math.cos(ang) * rr, cy + Math.sin(ang) * rr]);
+  }
+  for (let y = Math.floor(cy - rOut); y <= Math.ceil(cy + rOut); y++) {
+    const xs = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i], q = pts[(i + 1) % pts.length];
+      if ((p[1] <= y && q[1] > y) || (q[1] <= y && p[1] > y)) {
+        xs.push(p[0] + (y - p[1]) / (q[1] - p[1]) * (q[0] - p[0]));
+      }
+    }
+    xs.sort((u, v) => u - v);
+    for (let i = 0; i + 1 < xs.length; i += 2) aSpan(a, y, Math.round(xs[i]), Math.round(xs[i + 1]), c);
+  }
+}
+// tapered vertical spike (rice / needle bullets): widest at `mid`, points at both ends
+function aSpike(a, cx, y0, y1, w, c) {
+  const n = y1 - y0;
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    const ww = w * Math.pow(Math.sin(t * PI), 0.55);
+    aSpan(a, y0 + i, Math.round(cx - ww), Math.round(cx + ww), c);
+  }
+}
+
+// pad the buffer by 1px, add the rim/silhouette outline, then scale x2:
+// padding is what lets a sprite's widest row keep a closed outline.
+function aPad(a, pad) {
+  const o = mkArt(a.w + pad * 2, a.h + pad * 2);
+  aBlit(o, a, pad, pad, false);
+  return o;
+}
+function finish(a, rim) {
+  const p = aPad(a, 1);
+  aOutline(p, rim);
+  return aScale(p, 2);
+}
+
+// ===========================================================================
+//  CHARACTERS
+// ===========================================================================
+// GUMI -- the player.  Logical 16x19, front-facing chibi: green bob with side
+// locks, amber goggles pushed up on the forehead, white coat with a mint
+// collar and a dark belt seam, skirt, arms.
+function artGumi() {
+  const a = mkArt(18, 22);
+  const cx = 8;
+  // back hair + side locks
+  aEllipse(a, 2.6, 8, 2.2, 4.2, PAL.mintD);
+  aEllipse(a, 13.4, 8, 2.2, 4.2, PAL.mintD);
+  aEllipse(a, cx, 6, 5.4, 5, PAL.mintD);
+  // legs / skirt
+  aRRect(a, 5, 18, 7, 4, 1, PAL.mintD);
+  aRect(a, 6, 20, 2, 2, PAL.cream); aRect(a, 9, 20, 2, 2, PAL.cream);
+  // arms (shoulders out from the coat)
+  aRect(a, 2, 13, 2, 5, PAL.cream); aRect(a, 13, 13, 2, 5, PAL.cream);
+  aRect(a, 2, 17, 2, 1, PAL.skin); aRect(a, 13, 17, 2, 1, PAL.skin);
+  // coat: shoulders then a flared skirt shape
+  aRRect(a, 4, 12, 9, 4, 2, PAL.white);
+  aEgg(a, cx, 14, 19, 4.4, 5.4, PAL.white);
+  aRect(a, 5, 18, 7, 1, PAL.grey);
+  // mint collar + seam + pocket
+  aRect(a, 6, 12, 5, 1, PAL.mint);
+  aRect(a, 8, 13, 1, 5, PAL.greyD);
+  aRect(a, 10, 15, 2, 1, PAL.mintD);
+  // head + chin line
+  aEllipse(a, cx, 8, 4.2, 4, PAL.skin);
+  aRect(a, 5, 11, 7, 1, PAL.skinD);
+  // bangs
+  aEllipse(a, cx, 4.6, 5, 2.6, PAL.mint);
+  aSet(a, 3, 6, PAL.mint); aSet(a, 4, 6, PAL.mint);
+  aSet(a, 11, 6, PAL.mint); aSet(a, 12, 6, PAL.mint);
+  aSet(a, cx, 3, PAL.mintL); aSet(a, cx - 1, 3, PAL.mintL);
+  // goggles: gold strap + two amber lenses pushed up on the hairline
+  aRect(a, 2, 3, 13, 1, PAL.goldD);
+  aRRect(a, 2, 1, 5, 3, 1, PAL.gold);
+  aRRect(a, 10, 1, 5, 3, 1, PAL.gold);
+  aRect(a, 3, 2, 2, 1, PAL.goldL); aRect(a, 11, 2, 2, 1, PAL.goldL);
+  aSet(a, 4, 3, PAL.goldD); aSet(a, 12, 3, PAL.goldD);
+  // eyes + blush + mouth
+  aRect(a, 6, 8, 1, 2, PAL.ink); aRect(a, 10, 8, 1, 2, PAL.ink);
+  aSet(a, 6, 8, PAL.mintD); aSet(a, 10, 8, PAL.mintD);
+  aSet(a, 5, 10, PAL.pink); aSet(a, 11, 10, PAL.pink);
+  aRect(a, 7, 10, 3, 1, PAL.pinkD);
+  return finish(a, PAL.ink);
+}
+
+// MIKU as the OUTER DOLL -- the boss.  Logical 32x38 matryoshka-shelled idol:
+// teal twin-tails with gold ties, a clean 1px zigzag crack down the shell and
+// a flat doll silhouette painted on the apron.
+function artMiku() {
+  const a = mkArt(32, 38);
+  const cx = 16;
+  // twin tails (behind)
+  aPath(a, [[7, 6], [3, 11], [2, 17], [5, 22], [2, 27]], PAL.tealD, 4);
+  aPath(a, [[25, 6], [29, 11], [30, 17], [27, 22], [30, 27]], PAL.tealD, 4);
+  aPath(a, [[7, 7], [4, 12], [3, 17], [6, 21]], PAL.teal, 2);
+  aPath(a, [[25, 7], [28, 12], [29, 17], [26, 21]], PAL.teal, 2);
+  aPath(a, [[4, 13], [3, 17]], PAL.tealL, 1);
+  aPath(a, [[28, 13], [29, 17]], PAL.tealL, 1);
+  // gold hair ties with a pink bead
+  aRect(a, 5, 4, 4, 3, PAL.gold); aRect(a, 23, 4, 4, 3, PAL.gold);
+  aSet(a, 6, 5, PAL.pink); aSet(a, 24, 5, PAL.pink);
+  aSet(a, 5, 4, PAL.goldL); aSet(a, 23, 4, PAL.goldL);
+  // shell body: a real egg (narrow shoulders, wide round base)
+  aEgg(a, cx, 20, 36, 5.2, 11.0, PAL.cream);
+  aEgg(a, cx, 23, 36, 3.6, 8.4, PAL.white);
+  // painted apron panel with a flat doll silhouette on it
+  aEgg(a, cx + 1, 26, 36, 2.6, 5.6, PAL.teal);
+  aRect(a, cx - 3, 35, 9, 1, PAL.tealL);
+  aEllipse(a, cx + 1, 30, 2.0, 1.8, PAL.pinkL);
+  aEgg(a, cx + 1, 30.5, 35, 1.2, 2.6, PAL.pink);
+  // the shell crack: a clean 2px zigzag down the left of the shell
+  for (let y = 21; y <= 36; y++) {
+    const wob = Math.round(Math.sin((y - 21) * 0.8) * 2.0);
+    aSet(a, cx - 6 + wob, y, PAL.ink2);
+    aSet(a, cx - 5 + wob, y, PAL.ink2);
+    if (y === 21 || y === 36) { aSet(a, cx - 7 + wob, y, PAL.gold); aSet(a, cx - 4 + wob, y, PAL.gold); }
+  }
+  // bodice + tie
+  aRect(a, 12, 20, 9, 3, PAL.ink2);
+  aRect(a, 15, 20, 3, 4, PAL.pink);
+  aSet(a, 16, 24, PAL.pinkDD); aSet(a, 15, 21, PAL.pinkL);
+  // head
+  aEllipse(a, cx, 13.5, 7, 7, PAL.skin);
+  aRect(a, 11, 19, 11, 1, PAL.skinD);
+  // hair cap + bangs
+  aEllipse(a, cx, 9.5, 8.6, 5.4, PAL.teal);
+  aEllipse(a, cx, 6.4, 6.6, 3.2, PAL.tealL);
+  aEllipse(a, 10, 11, 2, 2.6, PAL.teal); aEllipse(a, 22, 11, 2, 2.6, PAL.teal);
+  aRect(a, 12, 8, 3, 2, PAL.teal); aRect(a, 17, 8, 3, 2, PAL.teal);
+  aSet(a, 16, 5, PAL.tealL);
+  // eyes
+  aRect(a, 11, 12, 2, 3, PAL.ink); aRect(a, 19, 12, 2, 3, PAL.ink);
+  aSet(a, 11, 13, PAL.teal); aSet(a, 20, 13, PAL.teal);
+  aSet(a, 12, 13, PAL.tealL); aSet(a, 19, 14, PAL.tealL);
+  aRect(a, 11, 11, 3, 1, PAL.tealD); aRect(a, 18, 11, 3, 1, PAL.tealD);
+  // blush + mouth
+  aSet(a, 10, 17, PAL.pink); aSet(a, 21, 17, PAL.pink);
+  aRect(a, 15, 17, 3, 1, PAL.pinkD); aSet(a, 14, 16, PAL.pinkD); aSet(a, 18, 16, PAL.pinkD);
+  return finish(a, PAL.ink);
+}
+
+// ===========================================================================
+//  ENEMIES  --  recognisable objects: matryoshka dolls, a gramophone, a sewing
+//  spool, a mirror frame, a spinning top, pale "inner twin" dolls.
+// ===========================================================================
+function matryoshka(w, h, kerchief, dress, apron, opts) {
+  opts = opts || {};
+  const a = mkArt(w, h);
+  const cx = (w - 1) / 2;
+  const headR = Math.min(w * 0.36, h * 0.25);
+  const headY = headR + 1;
+  aEgg(a, cx, headY + headR * 0.45, h - 1, headR * 0.62, w * 0.46, dress);
+  if (apron) aEgg(a, cx, headY + headR * 1.2, h - 2.5, headR * 0.4, w * 0.28, apron);
+  aEllipse(a, cx, headY, headR, headR, PAL.skin);
+  // kerchief cap, symmetric
+  aEllipse(a, cx, headY - headR * 0.55, headR * 1.02, headR * 0.72, kerchief);
+  const bx0 = Math.round(cx - headR), bx1 = Math.round(cx + headR);
+  aRect(a, bx0, Math.round(headY - 1.6), bx1 - bx0 + 1, 1, kerchief);
+  aSet(a, Math.round(cx), Math.round(headY - headR - 0.6), PAL.gold);
+  if (opts.face !== false) {
+    const ey = Math.round(headY + (opts.eyeY === undefined ? 0 : opts.eyeY));
+    const ex = Math.max(1, Math.round(headR * 0.45));
+    aRect(a, Math.round(cx) - ex, ey, 1, 2, PAL.ink);
+    aRect(a, Math.round(cx) + ex, ey, 1, 2, PAL.ink);
+    aSet(a, Math.round(cx) - ex - 1, ey + 2, PAL.pink);
+    aSet(a, Math.round(cx) + ex + 1, ey + 2, PAL.pink);
+    aSet(a, Math.round(cx), ey + 2, PAL.pinkD);
+  }
+  return finish(a, PAL.ink);
+}
+function artDoll() { return matryoshka(13, 16, PAL.red, PAL.pinkD, PAL.cream); }
+function artDollV() { return matryoshka(13, 16, PAL.violet, PAL.violetD, PAL.violetL); }
+function artDollG() { return matryoshka(13, 16, PAL.gold, PAL.goldD, PAL.cream); }
+function artTwin() { return matryoshka(12, 15, PAL.grey, PAL.greyD, PAL.cream); }
+
+// Gramophone: solid wooden cabinet (3/4 box) with a turntable and crank, and a
+// flared gold bell horn opening up-right.  Logical 20x20.
+function artGramo() {
+  const a = mkArt(20, 20);
+  // cabinet top face (lighter) then front face
+  for (let i = 0; i < 4; i++) aRect(a, 3 + i, 12 - i, 12, 1, i < 2 ? PAL.woodL : PAL.wood);
+  aRect(a, 2, 13, 13, 6, PAL.woodD);
+  aRect(a, 3, 14, 11, 4, PAL.wood);
+  aRect(a, 3, 14, 11, 1, PAL.woodL);
+  aRect(a, 2, 18, 13, 1, PAL.ink2);
+  // turntable disc, label, tonearm
+  aEllipse(a, 7, 16, 3.6, 1.8, PAL.ink);
+  aEllipse(a, 7, 16, 1.4, 0.8, PAL.gold);
+  aLine(a, 11, 14, 8, 16, PAL.steel, 1);
+  aSet(a, 11, 13, PAL.steelD);
+  // crank on the right side
+  aRect(a, 15, 15, 3, 1, PAL.greyD); aRect(a, 17, 12, 1, 4, PAL.grey);
+  aSet(a, 17, 12, PAL.steel);
+  // horn: thin neck curving up-right, then a flared bell
+  aPath(a, [[8, 13], [10, 11], [12, 9]], PAL.goldD, 3);
+  for (let i = 0; i <= 9; i++) {
+    const t = i / 9;
+    const hx = lerp(12.5, 16.5, t);
+    const hy = lerp(9.5, 4.5, t);
+    const r = lerp(1.1, 4.6, t * t * 0.6 + t * 0.4);
+    aEllipse(a, hx, hy, r * 0.72, r, PAL.gold);
+  }
+  // bell mouth (dark inside, gold lip)
+  aEllipse(a, 17, 3.6, 3.2, 4.2, PAL.goldL);
+  aEllipse(a, 17.4, 3.6, 2.1, 3.1, PAL.ink2);
+  aSet(a, 15, 1, PAL.cream); aSet(a, 19, 6, PAL.goldL);
+  return finish(a, PAL.ink);
+}
+
+// Sewing spool (pink thread, wooden caps) with a steel needle and a thread
+// tail running from the spool to the needle's eye.  Logical 14x18.
+function artSpool() {
+  const a = mkArt(14, 18);
+  aRect(a, 3, 5, 6, 8, PAL.pink);
+  for (let y = 6; y < 13; y += 2) aRect(a, 3, y, 6, 1, PAL.pinkD);
+  aRect(a, 3, 5, 1, 8, PAL.pinkL);
+  aRect(a, 1, 3, 10, 2, PAL.woodD); aRect(a, 1, 13, 10, 2, PAL.woodD);
+  aRect(a, 2, 3, 8, 1, PAL.woodL); aRect(a, 2, 13, 8, 1, PAL.woodL);
+  // steel needle: 1px shaft, eye at the top (dark pixel), point at the bottom
+  aRect(a, 12, 3, 1, 12, PAL.steel);
+  aSet(a, 12, 4, PAL.steelD);              // the eye
+  aSet(a, 12, 15, PAL.white); aSet(a, 12, 16, PAL.white);
+  aSet(a, 13, 3, PAL.steelD);
+  // thread tail from the spool to the eye
+  aPath(a, [[9, 7], [10, 5], [11, 4]], PAL.pinkL, 1);
+  return finish(a, PAL.ink);
+}
+
+// Ornate standing mirror: gold frame on a foot with bead ornaments, pale glass
+// with two diagonal streaks and a simple tinted bust reflected in it.
+// Logical 15x19.
+function artMirror() {
+  const a = mkArt(15, 19);
+  aRect(a, 7, 14, 1, 3, PAL.goldD);
+  aRect(a, 4, 17, 7, 2, PAL.goldD);
+  aSet(a, 4, 17, PAL.gold); aSet(a, 10, 17, PAL.gold);
+  aEllipse(a, 7, 8, 6, 7.2, PAL.goldD);
+  aEllipse(a, 7, 8, 5, 6.2, PAL.gold);
+  aEllipse(a, 7, 8, 4, 5.2, PAL.blueL);
+  aEllipse(a, 7, 8.5, 3.2, 4.2, PAL.blue);
+  // bead ornaments on the frame
+  aSet(a, 7, 1, PAL.goldL); aSet(a, 4, 3, PAL.goldL); aSet(a, 10, 3, PAL.goldL);
+  aSet(a, 2, 9, PAL.goldL); aSet(a, 12, 9, PAL.goldL);
+  // reflected bust (head + shoulders), flat silhouette
+  aEllipse(a, 7, 7, 2.0, 2.0, PAL.teal);
+  aEgg(a, 7, 8, 12, 1.6, 3.0, PAL.tealD);
+  aRect(a, 5, 12, 5, 1, PAL.tealD);
+  // glass glints
+  aLine(a, 4, 7, 6, 4, PAL.white, 1);
+  aLine(a, 5, 12, 7, 13, PAL.white, 1);
+  return finish(a, PAL.ink);
+}
+
+// Spinning top: knob, striped conical body, steel point.  Logical 13x15.
+function artTop() {
+  const a = mkArt(13, 15);
+  const cx = 6;
+  for (let y = 4; y <= 11; y++) {
+    const t = (y - 4) / 7;
+    const hw = 5.2 * Math.pow(1 - t, 0.72);
+    aSpan(a, y, Math.round(cx - hw), Math.round(cx + hw), ((y >> 1) & 1) ? PAL.pink : PAL.gold);
+  }
+  aRect(a, 1, 4, 11, 1, PAL.pinkD);
+  aRect(a, 4, 4, 5, 1, PAL.pinkL);
+  aEllipse(a, cx, 4, 5.4, 2.4, PAL.orange);
+  aEllipse(a, cx, 3, 4.4, 1.4, PAL.gold);
+  aRect(a, 6, 0, 1, 3, PAL.goldD); aRect(a, 5, 0, 3, 1, PAL.gold);
+  aRect(a, cx, 12, 1, 3, PAL.steel); aSet(a, cx, 12, PAL.white);
+  return finish(a, PAL.ink);
+}
+
+// ===========================================================================
+//  BULLETS  --  warm bodies + pale rim so they read on a dark field.  Shapes
+//  (not just colours) distinguish the types; none of them has a face, so no
+//  bullet can be mistaken for an enemy doll.
+// ===========================================================================
+function artBDoll() {          // 9x10 -> 18x20 : the matryoshka bullet
+  const a = mkArt(9, 10);
+  const cx = 4;
+  aEgg(a, cx, 4, 10, 2.4, 3.6, PAL.pinkD);
+  aEgg(a, cx, 5.5, 9.5, 1.5, 2.4, PAL.cream);
+  aEllipse(a, cx, 3.6, 3.0, 2.8, PAL.pinkL);
+  aEllipse(a, cx, 1.8, 3.2, 1.8, PAL.pink);
+  aSet(a, cx, 0, PAL.gold);
+  aRect(a, cx - 2, 2, 1, 1, PAL.white);
+  return finish(a, PAL.rim);
+}
+function artBDollBig() {       // 13x14 -> 26x28 : the big nesting-shell bullet
+  const a = mkArt(13, 14);
+  const cx = 6;
+  aEgg(a, cx, 4, 14, 3.4, 5.8, PAL.red);
+  aEgg(a, cx, 5, 13, 2.4, 4.2, PAL.gold);
+  aEgg(a, cx, 6, 12, 1.5, 2.8, PAL.cream);
+  aEllipse(a, cx, 3, 3.6, 2.6, PAL.gold);
+  aRect(a, cx - 3, 2, 1, 1, PAL.white);
+  aSet(a, cx, 0, PAL.orange);
+  return finish(a, PAL.rim);
+}
+function artBRice() {          // 5x12 -> 10x24 : sewing-needle spike
+  const a = mkArt(5, 12);
+  aSpike(a, 2, 0, 11, 2.0, PAL.gold);
+  aSpike(a, 2, 1.5, 9.5, 0.9, PAL.cream);
+  aSet(a, 2, 5, PAL.white);
+  return finish(a, PAL.rim);
+}
+function artBOrb() {           // 7x7 -> 14x14
+  const a = mkArt(7, 7);
+  aEllipse(a, 3, 3, 2.8, 2.8, PAL.magenta);
+  aEllipse(a, 3, 3, 1.9, 1.9, PAL.magentaL);
+  aSet(a, 2, 2, PAL.white);
+  return finish(a, PAL.rim);
+}
+function artBStar() {          // 9x9 -> 18x18
+  const a = mkArt(9, 9);
+  aStar(a, 4, 4.2, 4.0, 1.9, 5, PAL.gold, -PI / 2);
+  aStar(a, 4, 4.2, 2.3, 1.1, 5, PAL.goldL, -PI / 2);
+  aRect(a, 3, 3, 2, 2, PAL.white);
+  return finish(a, PAL.rim);
+}
+function artBNote() {          // 9x11 -> 18x22 : a music note
+  const a = mkArt(9, 11);
+  aEllipse(a, 3, 8, 2.6, 2.0, PAL.violet);
+  aEllipse(a, 3, 8, 1.5, 1.0, PAL.violetL);
+  aSet(a, 2, 7, PAL.white);
+  aRect(a, 5, 1, 1, 7, PAL.violet);
+  aRect(a, 6, 1, 3, 1, PAL.violet);
+  aRect(a, 8, 2, 1, 2, PAL.violet);
+  aRect(a, 6, 2, 1, 1, PAL.violetL);
+  return finish(a, PAL.rim);
+}
+function artBShard() {         // 7x9 -> 14x18 : thread shard (true rhombus)
+  const a = mkArt(7, 9);
+  const cx = 3;
+  for (let y = 0; y < 9; y++) {
+    const hw = Math.min(y, 8 - y) * 0.78;
+    if (hw < 0.4) { aSet(a, cx, y, PAL.cream); continue; }
+    aSpan(a, y, Math.round(cx - hw), Math.round(cx + hw), PAL.cream);
+  }
+  // facets: bright upper-left, shaded lower-right
+  aLine(a, 3, 2, 1, 4, PAL.white, 1);
+  aLine(a, 3, 2, 3, 5, PAL.white, 1);
+  aLine(a, 4, 5, 2, 7, PAL.violetL, 1);
+  aLine(a, 5, 4, 3, 7, PAL.violetL, 1);
+  return finish(a, PAL.rim);
+}
+function artBRing() {          // 13x13 -> 26x26 : hollow ring
+  const a = mkArt(13, 13);
+  for (let y = 0; y < 13; y++) for (let x = 0; x < 13; x++) {
+    const d = Math.hypot(x - 6, y - 6);
+    if (d > 5.6 || d < 2.9) continue;
+    if (d > 4.8) { aSet(a, x, y, PAL.goldL); continue; }
+    aSet(a, x, y, d < 3.7 ? PAL.white : PAL.gold);
+  }
+  return finish(a, PAL.rim);
+}
+function artBPetal() {         // 7x11 -> 14x22 : a petal / quill leaf
+  const a = mkArt(7, 11);
+  const cx = 3;
+  for (let y = 0; y < 11; y++) {
+    const t = y / 10;
+    const s = Math.pow(Math.sin(t * PI), 0.65);
+    const wl = 2.4 * s, wr = 1.5 * s;
+    if (s < 0.15) { aSet(a, cx, y, PAL.blueL); continue; }
+    aSpan(a, y, Math.round(cx - wl), Math.round(cx + wr), PAL.blue);
+  }
+  // rachis + vein
+  aLine(a, cx, 1, cx, 9, PAL.white, 1);
+  aLine(a, cx - 1, 4, cx - 2, 6, PAL.blueL, 1);
+  aLine(a, cx + 1, 6, cx + 2, 8, PAL.blueD, 1);
+  return finish(a, PAL.rim);
+}
+
+// ===========================================================================
+//  PLAYER SHOTS + HUD  --  thin, luminous, no dark caps: light, not objects.
+// ===========================================================================
+function artNeedle() {         // 4x12 -> 8x24 : thin cyan talisman
+  const a = mkArt(4, 12);
+  aSpike(a, 1.5, 0, 11, 1.5, PAL.cyan);
+  aSpan(a, 1, 1, 2, PAL.white);
+  aSet(a, 2, 0, PAL.white);
+  aRect(a, 1, 4, 1, 6, PAL.white);
+  return finish(a, PAL.rimD);
+}
+function artBead() {           // 5x5 -> 10x10
+  const a = mkArt(5, 5);
+  aEllipse(a, 2, 2, 2.1, 2.1, PAL.cyan);
+  aSet(a, 2, 2, PAL.white);
+  aSet(a, 1, 1, PAL.blueL);
+  return finish(a, PAL.rimD);
+}
+function artOpt() {            // 8x10 -> 16x20 : the option doll
+  const a = mkArt(8, 10);
+  const cx = 3;
+  aEgg(a, cx, 4, 9, 2.2, 3.2, PAL.mintDD);
+  aEgg(a, cx, 5, 9, 1.2, 2.0, PAL.cream);
+  aEllipse(a, cx, 3.4, 2.8, 2.6, PAL.skin);
+  aEllipse(a, cx, 1.8, 2.8, 1.6, PAL.mint);
+  aSet(a, cx, 0, PAL.gold);
+  aRect(a, cx - 1, 3, 1, 2, PAL.mintDD);
+  aRect(a, cx + 1, 3, 1, 2, PAL.mintDD);
+  aSet(a, cx, 5, PAL.pink);
+  return finish(a, PAL.ink);
+}
+function heartShape(a, c) {
+  aRect(a, 1, 1, 2, 2, c); aRect(a, 4, 1, 2, 2, c);
+  aRect(a, 1, 2, 5, 2, c);
+  aRect(a, 2, 4, 3, 1, c);
+  aSet(a, 3, 5, c);
+}
+function artHeart() {          // 7x7 -> 14x14
+  const a = mkArt(7, 7);
+  heartShape(a, PAL.pink);
+  aRect(a, 2, 2, 1, 1, PAL.pinkL);
+  aSet(a, 3, 1, PAL.cream);
+  return finish(a, PAL.ink);
+}
+function artHeartEmpty() {     // 7x7 -> 14x14 : a hollow grey heart
+  const a = mkArt(7, 7);
+  heartShape(a, PAL.greyD);
+  aRect(a, 2, 2, 3, 2, PAL.n2);
+  aSet(a, 3, 4, PAL.n2);
+  return finish(a, PAL.grey);
+}
+function artStarIcon() {       // 7x7 -> 14x14
+  const a = mkArt(7, 7);
+  aStar(a, 3, 3.2, 3.2, 1.6, 5, PAL.gold, -PI / 2);
+  aSet(a, 3, 3, PAL.goldL);
+  return finish(a, PAL.ink);
+}
+
+// ===========================================================================
+//  Build every sprite once.
+// ===========================================================================
+function buildSprites() {
+  const S = {};
+  S.gumi = artGumi();
+  S.miku = artMiku();
+  S.doll = artDoll();
+  S.dollV = artDollV();
+  S.dollG = artDollG();
+  S.twin = artTwin();
+  S.gramo = artGramo();
+  S.spool = artSpool();
+  S.mirror = artMirror();
+  S.top = artTop();
+  S.bDoll = artBDoll();
+  S.bDollBig = artBDollBig();
+  S.bRice = artBRice();
+  S.bOrb = artBOrb();
+  S.bStar = artBStar();
+  S.bNote = artBNote();
+  S.bShard = artBShard();
+  S.bRing = artBRing();
+  S.bPetal = artBPetal();
+  S.needle = artNeedle();
+  S.bead = artBead();
+  S.opt = artOpt();
+  S.heart = artHeart();
+  S.heartEmpty = artHeartEmpty();
+  S.star = artStarIcon();
+  return S;
+}
+// ===========================================================================
+//  SPRITE BAKING  --  turn the RGBA buffers from 15_art.js into canvases once,
+//  and expose drawSpr() (centred blit) for the renderer.
+// ===========================================================================
+const SPR = {};
+let SPRITES_READY = false;
+
+function bakeCanvas(a) {
+  const c = document.createElement('canvas');
+  c.width = a.w; c.height = a.h;
+  const g = c.getContext('2d');
+  if (g.createImageData && g.putImageData) {
+    const img = g.createImageData(a.w, a.h);
+    img.data.set(a.d);
+    g.putImageData(img, 0, 0);
+  } else {
+    // fallback: run-length blit
+    for (let y = 0; y < a.h; y++) {
+      let x = 0;
+      while (x < a.w) {
+        const i = (y * a.w + x) * 4;
+        if (a.d[i + 3] === 0) { x++; continue; }
+        const r = a.d[i], gg = a.d[i + 1], b = a.d[i + 2], al = a.d[i + 3];
+        let len = 1;
+        while (x + len < a.w) {
+          const j = (y * a.w + x + len) * 4;
+          if (a.d[j] !== r || a.d[j + 1] !== gg || a.d[j + 2] !== b || a.d[j + 3] !== al) break;
+          len++;
+        }
+        g.fillStyle = css([r, gg, b, al]);
+        g.fillRect(x, y, len, 1);
+        x += len;
+      }
+    }
+  }
+  return c;
+}
+
+function bakeSprites() {
+  if (SPRITES_READY) return;
+  const art = buildSprites();
+  for (const k in art) SPR[k] = bakeCanvas(art[k]);
+  SPRITES_READY = true;
+}
+
+// centred blit; `alpha` is a 0..1 multiplier on the sprite's own alpha
+function drawSpr(g, name, cx, cy, alpha) {
+  const s = SPR[name];
+  if (!s) return;
+  const ox = Math.round(cx - s.width / 2), oy = Math.round(cy - s.height / 2);
+  if (alpha !== undefined && alpha < 1) {
+    const p = g.globalAlpha;
+    g.globalAlpha = p * alpha;
+    g.drawImage(s, ox, oy);
+    g.globalAlpha = p;
+  } else {
+    g.drawImage(s, ox, oy);
+  }
+}
+function sprHalf(name) {
+  const s = SPR[name];
+  return s ? { w: s.width / 2, h: s.height / 2 } : { w: 8, h: 8 };
+}
+// ===========================================================================
+//  AUDIO  --  procedural Web Audio music + SFX
+//  Every track is a 16th-note step sequencer written in note names:
+//    lead  : hand-written melody, 16 tokens per bar
+//    bass  : generated from the bar's chord (root / fifth / octave bounce)
+//    arp   : generated chord-tone 16ths (music box)
+//    pad   : generated held triad
+//    drum  : generated kick / snare / hat pattern
+//  Instruments: pulse lead through a lowpass, triangle bass, sine "music box"
+//  bells (the doll-house theme), noise percussion.  A short delay gives the
+//  whole thing the air of a music box in a big wooden shell.
+//  No browser randomness: percussion noise is filled from dhash().
+// ===========================================================================
+const NOTE_BASE = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
+function noteFreq(name) {
+  const m = /^([a-g])([#b]?)(\d)$/.exec(name);
+  if (!m) return 0;
+  let midi = 12 * (parseInt(m[3], 10) + 1) + NOTE_BASE[m[1]];
+  if (m[2] === '#') midi++;
+  else if (m[2] === 'b') midi--;
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+const CHORDS = {
+  Em: { r: 'e', t: 'g', f: 'b' }, C: { r: 'c', t: 'e', f: 'g' }, G: { r: 'g', t: 'b', f: 'd' },
+  D: { r: 'd', t: 'f#', f: 'a' }, Am: { r: 'a', t: 'c', f: 'e' }, F: { r: 'f', t: 'a', f: 'c' },
+  Bm: { r: 'b', t: 'd', f: 'f#' }, A: { r: 'a', t: 'c#', f: 'e' }, E: { r: 'e', t: 'g#', f: 'b' },
+};
+
+// ---- melody: 16 tokens per bar, '-' holds, '.' rests ----------------------
+function parseBars(bars, chan) {
+  const out = [];
+  let step = 0;
+  for (let bi = 0; bi < bars.length; bi++) {
+    const toks = bars[bi].trim().split(/\s+/);
+    if (toks.length !== 16) throw new Error('music: bar ' + bi + ' of ' + chan + ' has ' + toks.length + ' steps (need 16)');
+    for (let t = 0; t < 16; t++) {
+      const tok = toks[t];
+      if (tok === '-' || tok === '.') continue;
+      const f = noteFreq(tok);
+      if (!f) throw new Error('music: bad note "' + tok + '" in ' + chan + ' bar ' + bi);
+      // length: count following '-' tokens
+      let len = 1;
+      while (t + len < 16 && toks[t + len] === '-') len++;
+      out.push({ step: step + t, freq: f, dur: len });
+    }
+    step += 16;
+  }
+  return out;
+}
+function genBass(chords, oct) {
+  const out = [];
+  for (let b = 0; b < chords.length; b++) {
+    const c = CHORDS[chords[b]];
+    const r = noteFreq(c.r + oct), f = noteFreq(c.f + oct), o = noteFreq(c.r + (oct + 1));
+    const pat = [[0, r], [2, r], [4, f], [6, r], [8, o], [10, r], [12, f], [14, f]];
+    for (let i = 0; i < pat.length; i++) out.push({ step: b * 16 + pat[i][0], freq: pat[i][1], dur: 2 });
+  }
+  return out;
+}
+// the music-box arpeggio walks the chord tones, but turns the order around
+// every bar so it never sounds like a stuck loop
+const ARP_SHAPES = [
+  [0, 1, 2, 1], [0, 2, 1, 3], [2, 1, 0, 1], [0, 1, 3, 2],
+  [1, 2, 3, 2], [0, 3, 2, 1],
+];
+function genArp(chords, from, to, every) {
+  const out = [];
+  for (let b = 0; b < chords.length; b++) {
+    const c = CHORDS[chords[b]];
+    const nt = [
+      noteFreq(c.r + '4'), noteFreq(c.t + '4'), noteFreq(c.f + '4'),
+      noteFreq(c.r + '5'),           // the octave up, used as a sparkle
+    ];
+    const shape = ARP_SHAPES[b % ARP_SHAPES.length];
+    let k = 0;
+    for (let s = from; s < to; s += every, k++) {
+      out.push({ step: b * 16 + s, freq: nt[shape[k % 4]], dur: every });
+    }
+  }
+  return out;
+}
+function genPad(chords) {
+  const out = [];
+  for (let b = 0; b < chords.length; b++) {
+    const c = CHORDS[chords[b]];
+    for (const s of [0, 8]) {
+      out.push({ step: b * 16 + s, freq: noteFreq(c.r + '3'), dur: 8, pad: true });
+      out.push({ step: b * 16 + s, freq: noteFreq(c.t + '3'), dur: 8, pad: true });
+      out.push({ step: b * 16 + s, freq: noteFreq(c.f + '3'), dur: 8, pad: true });
+    }
+  }
+  return out;
+}
+function genDrums(bars, hatEvery, kickEvery) {
+  const out = [];
+  for (let b = 0; b < bars; b++) {
+    for (let s = 0; s < 16; s += hatEvery) out.push({ step: b * 16 + s, drum: 'h', vel: (s % 4 === 0) ? 1 : 0.55 });
+    for (let s = 0; s < 16; s += kickEvery) out.push({ step: b * 16 + s, drum: 'k', vel: 1 });
+    out.push({ step: b * 16 + 4, drum: 's', vel: 0.9 });
+    out.push({ step: b * 16 + 12, drum: 's', vel: 0.9 });
+    if (b % 2 === 1) out.push({ step: b * 16 + 14, drum: 'k', vel: 0.7 });
+    // a small snare/hat fill closes every fourth bar
+    if (b % 4 === 3) {
+      for (let s = 13; s < 16; s++) out.push({ step: b * 16 + s, drum: 's', vel: 0.35 + (s - 13) * 0.18 });
+      out.push({ step: b * 16 + 15, drum: 'h', vel: 0.9 });
+    }
+  }
+  return out;
+}
+
+// ---- the music ------------------------------------------------------------
+const MEL = {
+  stageA: [
+    'e5 - - b4 - e5 - g5 - f#5 - e5 - b4 - -',
+    'e5 - - b4 - e5 - g5 - a5 - g5 - e5 - -',
+    'c5 - - g4 - c5 - e5 - d5 - c5 - g4 - -',
+    'c5 - - g4 - c5 - e5 - g5 - e5 - d5 - -',
+    'd5 - - a4 - d5 - f#5 - e5 - d5 - a4 - -',
+    'd5 - - a4 - d5 - f#5 - a5 - f#5 - d5 - -',
+    'b4 - - - d5 - - e5 - - f#5 - - - a5 -',
+    'g5 - f#5 - e5 - d5 - e5 - - - . . . .',
+  ],
+  stageB: [
+    'g5 - - e5 - - c5 - - - g4 - - - . .',
+    'g5 - - e5 - - d5 - - - c5 - - - . .',
+    'b4 - - d5 - - g5 - - - f#5 - - - . .',
+    'e5 - - d5 - - b4 - - - g4 - - - . .',
+    'a4 - - c5 - - e5 - - - d5 - - - . .',
+    'e5 - - c5 - - a4 - - - e5 - - - . .',
+    'b4 - - e5 - - g5 - - - f#5 - - - e5 -',
+    'd5 - e5 - f#5 - g5 - - - - - . . . .',
+  ],
+  stageA2: [
+    'e5 - - b4 - e5 - g5 - f#5 - e5 - b4 - -',
+    'e5 - - b4 - e5 - b5 - a5 - g5 - e5 - -',
+    'c5 - - g4 - c5 - e5 - g5 - e5 - c5 - -',
+    'c5 - - g4 - c5 - g5 - a5 - g5 - e5 - -',
+    'd5 - - a4 - d5 - f#5 - a5 - f#5 - d5 - -',
+    'd5 - - a4 - d5 - a5 - b5 - a5 - f#5 - -',
+    'b4 - - e5 - g5 - b5 - e6 - b5 - g5 - -',
+    'e5 - d5 - c5 - b4 - e5 - - - . . . .',
+  ],
+  bossA: [
+    'e5 e5 - b4 - e5 e5 - g5 - f#5 e5 - b4 - -',
+    'g4 - - d5 - g5 - - f#5 - e5 - d5 - - -',
+    'd5 d5 - a4 - d5 d5 - f#5 - e5 d5 - a4 - -',
+    'c5 - - g4 - c5 - e5 - g5 - e5 - c5 - -',
+    'e5 e5 - b4 - e5 e5 - g5 - a5 g5 - e5 - -',
+    'g4 - - d5 - g5 - - a5 - g5 - d5 - - -',
+    'a4 - - e5 - a5 - - g5 - e5 - c5 - - -',
+    'd5 - e5 - f#5 - a5 - - - - - . . . .',
+  ],
+  bossA2: [
+    'e5 e5 - b4 - e5 e5 - g5 - a5 g5 - e5 - -',
+    'g4 - - d5 - g5 - - b5 - a5 - g5 - - -',
+    'd5 d5 - a4 - d5 d5 - a5 - f#5 d5 - a4 - -',
+    'c5 - - g4 - c5 - g5 - e5 - c5 - g4 - -',
+    'e5 e5 - b4 - e5 e5 - b5 - a5 g5 - e5 - -',
+    'g4 - - d5 - g5 - - a5 - b5 - g5 - - -',
+    'a4 - - e5 - a5 - - c6 - a5 - e5 - - -',
+    'd5 - f#5 - a5 - d6 - - - . . . . . .',
+  ],
+  finalA: [
+    'e5 b4 e5 g5 b5 g5 e5 b4 e5 b4 e5 g5 a5 g5 f#5 e5',
+    'g4 d5 g5 b5 g5 d5 g4 d5 g4 d5 g5 b5 a5 g5 d5 g4',
+    'd5 a4 d5 f#5 a5 f#5 d5 a4 d5 a4 d5 f#5 e5 d5 a4 c5',
+    'c5 g4 c5 e5 g5 e5 c5 g4 c5 g4 c5 e5 d5 c5 g4 e5',
+    'e5 b4 e5 g5 b5 g5 e5 b4 e5 b4 e5 g5 a5 b5 a5 g5',
+    'g4 d5 g5 b5 a5 g5 d5 g4 g4 d5 g5 b5 d6 b5 g5 d5',
+    'a4 e5 a5 c6 a5 e5 a4 e5 a4 e5 a5 c6 b5 a5 e5 c5',
+    'd5 f#5 a5 d6 a5 f#5 d5 a4 d5 f#5 a5 d6 . . . .',
+  ],
+  finalB: [
+    'b5 a5 g5 f#5 e5 f#5 g5 b5 e6 d6 b5 g5 a5 b5 g5 e5',
+    'd5 g5 b5 d6 b5 g5 d5 g5 b5 d6 b5 g5 a5 g5 d5 b4',
+    'c5 e5 g5 c6 e6 c6 g5 e5 c5 e5 g5 c6 b5 a5 g5 e5',
+    'e5 b4 e5 g5 b5 g5 e5 b4 g5 a5 b5 d6 e6 d6 b5 a5',
+    'g5 d5 g5 b5 d6 b5 g5 d5 g5 b5 d6 e6 f#6 e6 d6 b5',
+    'a5 e5 a5 c6 e6 c6 a5 e5 a5 c6 e6 c6 b5 a5 g5 e5',
+    'd5 f#5 a5 d6 f#6 d6 a5 f#5 d5 f#5 a5 d6 e6 d6 a5 f#5',
+    'e5 g5 b5 e6 b5 g5 e5 g5 b5 e6 . . . . . .',
+  ],
+  dialogueA: [
+    'b4 - - - - - g4 - - - - - e4 - - -',
+    'e4 - - - - - - - g4 - - - - - - -',
+    'g4 - - - - - e4 - - - - - c4 - - -',
+    'd4 - - - - - - - - - . . . . . .',
+    'b4 - - - - - g4 - - - - - e4 - - -',
+    'e4 - - - - - - - a4 - - - - - - -',
+    'a4 - - - - - g4 - - - - - e4 - - -',
+    'd4 - - - - - - - - - - - . . . .',
+  ],
+  clearA: [
+    'c5 - e5 - g5 - c6 - - - g5 - e5 - - -',
+    'b4 - d5 - g5 - b5 - - - g5 - d5 - - -',
+    'a4 - c5 - e5 - a5 - - - e5 - c5 - - -',
+    'f4 - a4 - c5 - f5 - a5 - - - - - . .',
+  ],
+  overA: [
+    'a5 - - g5 - - f5 - - e5 - - d5 - - -',
+    'c5 - - b4 - - a4 - - - . . . . . .',
+    'a4 - - c5 - - e5 - - d5 - - c5 - - -',
+    'b4 - - a4 - - g4 - - - . . . . . .',
+  ],
+};
+const MUSIC_SRC = {
+  title: {
+    bpm: 84, arp: { every: 4, vol: 0.5 }, drums: 0, bassVol: 0.5, padVol: 1,
+    blocks: [{ mel: 'dialogueA', prog: ['Em', 'C', 'G', 'D', 'Em', 'C', 'Am', 'D'] }],
+  },
+  dialogue: {
+    bpm: 84, arp: { every: 4, vol: 0.62 }, drums: 0, bassVol: 0.55, padVol: 1,
+    blocks: [{ mel: 'dialogueA', prog: ['Em', 'Em', 'C', 'C', 'G', 'G', 'Am', 'D'] }],
+  },
+  stage: {
+    bpm: 140, arp: { every: 4, vol: 0.5 }, drums: 1, bassVol: 1, padVol: 0.7,
+    blocks: [
+      { mel: 'stageA', prog: ['Em', 'Em', 'C', 'C', 'G', 'G', 'D', 'D'] },
+      { mel: 'stageB', prog: ['C', 'C', 'G', 'G', 'Am', 'Am', 'Em', 'Em'] },
+      { mel: 'stageA2', prog: ['Em', 'Em', 'C', 'C', 'G', 'G', 'D', 'D'] },
+    ],
+  },
+  boss: {
+    bpm: 158, arp: { every: 2, vol: 0.55 }, drums: 1, bassVol: 1, padVol: 0.6,
+    blocks: [
+      { mel: 'bossA', prog: ['Em', 'G', 'D', 'C', 'Em', 'G', 'Am', 'D'] },
+      { mel: 'bossA2', prog: ['Em', 'G', 'D', 'C', 'Em', 'G', 'Am', 'D'] },
+    ],
+  },
+  final: {
+    bpm: 172, arp: { every: 2, vol: 0.6 }, drums: 2, bassVol: 1.05, padVol: 0.7,
+    blocks: [
+      { mel: 'finalA', prog: ['Em', 'G', 'D', 'C', 'Em', 'G', 'Am', 'D'] },
+      { mel: 'finalB', prog: ['Em', 'G', 'C', 'Am', 'G', 'Am', 'D', 'Em'] },
+    ],
+  },
+  clear: {
+    bpm: 120, arp: { every: 4, vol: 0.5 }, drums: 1, bassVol: 0.9, padVol: 0.9,
+    blocks: [{ mel: 'clearA', prog: ['C', 'G', 'Am', 'F'] }],
+  },
+  over: {
+    bpm: 96, arp: { every: 4, vol: 0.45 }, drums: 0, bassVol: 0.8, padVol: 1,
+    blocks: [{ mel: 'overA', prog: ['Am', 'Am', 'F', 'Em'] }],
+  },
+};
+
+// ---- compile a track into per-step event tables ---------------------------
+function compileTrack(name) {
+  const src = MUSIC_SRC[name];
+  const blocks = src.blocks || [{ mel: null, prog: src.prog }];
+  const chords = [];
+  const lead = [];
+  for (const b of blocks) {
+    for (const c of b.prog) chords.push(c);
+    if (b.mel) lead.push(...parseBars(MEL[b.mel], name + ':' + b.mel));
+  }
+  const bars = chords.length;
+  const steps = bars * 16;
+  const at = (arr) => {
+    const t = new Array(steps).fill(null);
+    const multi = [];
+    for (const e of arr) {
+      if (e.step >= steps) continue;
+      if (t[e.step] === null) t[e.step] = e; else multi.push(e);
+    }
+    return { single: t, extra: multi };
+  };
+  const arpFrom = src.arp ? src.arp.every : 4;
+  return {
+    name, bpm: src.bpm, steps,
+    lead: at(lead),
+    bass: at(genBass(chords, '2')),
+    arp: at(genArp(chords, 0, 16, arpFrom)),
+    pad: at(genPad(chords)),
+    drums: at(src.drums ? genDrums(bars, src.drums === 2 ? 1 : 2, 8) : []),
+    vol: src,
+  };
+}
+
+// ---- the engine ----------------------------------------------------------
+const AUDIO = {
+  ctx: null, master: null, delay: null, noise: null,
+  ready: false, muted: false, want: 'none', playing: 'none',
+  track: null, step: 0, nextTime: 0, timer: null, startedAt: 0, susp: false,
+  errors: [],
+};
+
+function audioInit() {
+  if (AUDIO.ready) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  try {
+    const c = new AC();
+    AUDIO.ctx = c;
+    const master = c.createGain();
+    master.gain.value = 0.62;
+    // a gentle master lowpass takes the buzz off the pulse lead and the hats
+    const tone = c.createBiquadFilter();
+    tone.type = 'lowpass';
+    tone.frequency.value = 5200;
+    tone.Q.value = 0.6;
+    tone.connect(c.destination);
+    master.connect(tone);
+    AUDIO.master = master;
+    // a short feedback delay = "music box in a big wooden shell"
+    const d = c.createDelay(0.6);
+    d.delayTime.value = 0.27;
+    const fb = c.createGain(); fb.gain.value = 0.3;
+    const wet = c.createGain(); wet.gain.value = 0.22;
+    d.connect(fb); fb.connect(d); d.connect(wet); wet.connect(master);
+    AUDIO.delay = d;
+    // deterministic percussion noise
+    const n = c.createBuffer(1, 44100, 44100);
+    const nd = n.getChannelData(0);
+    for (let i = 0; i < nd.length; i++) nd[i] = dhash(i * 2654435761) * 2 - 1;
+    AUDIO.noise = n;
+    AUDIO.ready = true;
+    AUDIO.nextTime = c.currentTime + 0.08;
+    AUDIO.timer = setInterval(audioPump, 25);
+    audioSetTrack(AUDIO.want);
+  } catch (e) { AUDIO.errors.push(String(e)); }
+}
+
+function audioSetTrack(name) {
+  AUDIO.want = name;
+  if (!AUDIO.ready) return;
+  if (AUDIO.playing === name) return;
+  AUDIO.playing = name;
+  AUDIO.step = 0;
+  AUDIO.track = null;
+  if (name === 'none') return;
+  try { AUDIO.track = compileTrack(name); }
+  catch (e) { AUDIO.errors.push(String(e)); AUDIO.track = null; return; }
+  AUDIO.nextTime = Math.max(AUDIO.nextTime, AUDIO.ctx.currentTime + 0.06);
+}
+
+function audioVoice(wave, freq, when, dur, vol, dest, detune) {
+  const c = AUDIO.ctx;
+  const o = c.createOscillator();
+  const g = c.createGain();
+  o.type = wave;
+  o.frequency.value = freq;
+  if (detune) o.detune.value = detune;
+  g.gain.setValueAtTime(0.0001, when);
+  g.gain.linearRampToValueAtTime(vol, when + 0.012);
+  g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol * 0.35), when + Math.min(dur, 0.09));
+  g.gain.setValueAtTime(Math.max(0.0002, vol * 0.35), when + dur * 0.7);
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  o.connect(g); g.connect(dest || AUDIO.master);
+  o.start(when); o.stop(when + dur + 0.02);
+  return g;
+}
+// music-box voice: sine + inharmonic partial with a fast decay
+function audioBell(freq, when, dur, vol, dest) {
+  const c = AUDIO.ctx;
+  const g = c.createGain();
+  g.gain.setValueAtTime(0.0001, when);
+  g.gain.linearRampToValueAtTime(vol, when + 0.006);
+  g.gain.exponentialRampToValueAtTime(vol * 0.25, when + 0.09);
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  g.connect(dest || AUDIO.master);
+  for (const [mul, v] of [[1, 1], [2.01, 0.28], [3.02, 0.12]]) {
+    const o = c.createOscillator();
+    const pg = c.createGain();
+    o.type = 'sine'; o.frequency.value = freq * mul; pg.gain.value = v;
+    o.connect(pg); pg.connect(g);
+    o.start(when); o.stop(when + dur + 0.02);
+  }
+}
+function audioPerc(kind, when, vel) {
+  const c = AUDIO.ctx;
+  const g = c.createGain();
+  g.connect(AUDIO.master);
+  if (kind === 'k') {
+    const o = c.createOscillator();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(150, when);
+    o.frequency.exponentialRampToValueAtTime(48, when + 0.11);
+    g.gain.setValueAtTime(0.0001, when);
+    g.gain.linearRampToValueAtTime(0.34 * vel, when + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + 0.17);
+    o.connect(g); o.start(when); o.stop(when + 0.2);
+  } else {
+    const src = c.createBufferSource();
+    src.buffer = AUDIO.noise;
+    src.loop = true;
+    const f = c.createBiquadFilter();
+    const gg = c.createGain();
+    if (kind === 's') {
+      f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 0.9;
+      gg.gain.setValueAtTime(0.0001, when);
+      gg.gain.linearRampToValueAtTime(0.16 * vel, when + 0.004);
+      gg.gain.exponentialRampToValueAtTime(0.0001, when + 0.14);
+    } else {
+      f.type = 'highpass'; f.frequency.value = 6800;
+      gg.gain.setValueAtTime(0.0001, when);
+      gg.gain.linearRampToValueAtTime(0.055 * vel, when + 0.003);
+      gg.gain.exponentialRampToValueAtTime(0.0001, when + 0.05);
+    }
+    src.connect(f); f.connect(gg); gg.connect(g);
+    src.start(when); src.stop(when + 0.2);
+  }
+}
+
+function audioPump() {
+  if (!AUDIO.ready || !AUDIO.track) return;
+  const c = AUDIO.ctx;
+  if (c.state !== 'running') return;
+  const tr = AUDIO.track;
+  const stepDur = 60 / tr.bpm / 4;
+  let guard = 0;
+  while (AUDIO.nextTime < c.currentTime + 0.18 && guard++ < 48) {
+    const st = AUDIO.step, when = AUDIO.nextTime;
+    const L = tr.lead.single[st];
+    if (L) audioVoice('square', L.freq, when, L.dur * stepDur * 0.92, 0.10, AUDIO.delay);
+    const B = tr.bass.single[st];
+    if (B) audioVoice('triangle', B.freq, when, B.dur * stepDur * 0.9, 0.2 * tr.vol.bassVol, null);
+    const A = tr.arp.single[st];
+    if (A) audioBell(A.freq, when, A.dur * stepDur * 1.7, 0.075 * tr.vol.arp.vol, AUDIO.delay);
+    const P = tr.pad.single[st];
+    if (P) audioVoice('sine', P.freq, when, 8 * stepDur * 1.05, 0.045 * tr.vol.padVol, null);
+    const D = tr.drums.single[st];
+    if (D) audioPerc(D.drum, when, D.vel);
+    // extra simultaneous events (bass/arp/pad can share a step)
+    for (const e of [tr.bass.extra, tr.arp.extra, tr.pad.extra, tr.drums.extra]) {
+      for (let i = 0; i < e.length; i++) {
+        if (e[i].step !== st) continue;
+        if (e[i].drum) audioPerc(e[i].drum, when, e[i].vel);
+        else if (e[i].freq) audioBell(e[i].freq, when, e[i].dur * stepDur * 1.4, 0.05, AUDIO.delay);
+      }
+    }
+    AUDIO.nextTime = when + stepDur;
+    AUDIO.step = (st + 1) % tr.steps;
+  }
+}
+
+// ---- sound effects -------------------------------------------------------
+const SFX_LAST = {};
+const SFX_MIN_GAP = { shoot: 9, hit: 6, graze: 4 };
+
+function sfx(name, opt) {
+  const c = AUDIO.ctx;
+  if (!c || !AUDIO.ready || AUDIO.muted || c.state !== 'running') return;
+  const now = c.currentTime;
+  const gap = (SFX_MIN_GAP[name] || 2) / 60;
+  if (SFX_LAST[name] !== undefined && now - SFX_LAST[name] < gap) return;
+  SFX_LAST[name] = now;
+  const dest = AUDIO.master;
+  try {
+    switch (name) {
+      case 'shoot': audioVoice('square', 1500, now, 0.035, 0.014, dest); break;
+      case 'hit': audioPerc('h', now, 0.6); break;
+      case 'graze': audioBell(2400 + ((opt && opt.k) || 0) * 140, now, 0.09, 0.05, AUDIO.delay); break;
+      case 'kill': {
+        const o = c.createOscillator(), g = c.createGain();
+        o.type = 'square'; o.frequency.setValueAtTime(620, now);
+        o.frequency.exponentialRampToValueAtTime(140, now + 0.18);
+        g.gain.setValueAtTime(0.06, now);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+        o.connect(g); g.connect(dest); o.start(now); o.stop(now + 0.22);
+        audioPerc('s', now, 0.5);
+        break;
+      }
+      case 'hurt': {
+        const o = c.createOscillator(), g = c.createGain();
+        o.type = 'sawtooth'; o.frequency.setValueAtTime(900, now);
+        o.frequency.exponentialRampToValueAtTime(90, now + 0.5);
+        g.gain.setValueAtTime(0.22, now);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+        o.connect(g); g.connect(dest); o.start(now); o.stop(now + 0.58);
+        audioPerc('s', now, 1.4);
+        break;
+      }
+      case 'spell': {   // spell card declaration: rising chime
+        const notes = [880, 1108.7, 1318.5, 1760];
+        for (let i = 0; i < notes.length; i++) audioBell(notes[i], now + i * 0.07, 0.5, 0.075, AUDIO.delay);
+        break;
+      }
+      case 'phase': {   // sub-phase change: two-note blip
+        audioBell(1174.7, now, 0.22, 0.07, AUDIO.delay);
+        audioBell(1568, now + 0.09, 0.3, 0.06, AUDIO.delay);
+        break;
+      }
+      case 'bossdown': {
+        const notes = [1318.5, 1174.7, 987.8, 880, 740, 659.3];
+        for (let i = 0; i < notes.length; i++) audioBell(notes[i], now + i * 0.09, 0.42, 0.07, AUDIO.delay);
+        audioPerc('s', now, 1.2);
+        break;
+      }
+      case 'clear': {
+        const notes = [523.3, 659.3, 784, 1046.5, 1318.5];
+        for (let i = 0; i < notes.length; i++) audioBell(notes[i], now + i * 0.11, 0.9, 0.08, AUDIO.delay);
+        break;
+      }
+      case 'over': {
+        const notes = [440, 392, 329.6, 293.7, 220];
+        for (let i = 0; i < notes.length; i++) audioBell(notes[i], now + i * 0.16, 1.1, 0.08, AUDIO.delay);
+        break;
+      }
+      case 'wave': audioBell(987.8, now, 0.2, 0.05, AUDIO.delay); audioBell(1318.5, now + 0.08, 0.24, 0.04, AUDIO.delay); break;
+      case 'item': audioBell(1568, now, 0.12, 0.05, AUDIO.delay); break;
+      default: break;
+    }
+  } catch (e) { AUDIO.errors.push(String(e)); }
+}
+
+function audioSetMuted(m) {
+  AUDIO.muted = !!m;
+  if (AUDIO.master) AUDIO.master.gain.value = AUDIO.muted ? 0 : 0.62;
+}
+function audioSuspend(s) {
+  AUDIO.susp = !!s;
+  if (!AUDIO.ready) return;
+  try { if (s && AUDIO.ctx.state === 'running') AUDIO.ctx.suspend(); else if (!s && AUDIO.ctx.state === 'suspended') AUDIO.ctx.resume(); }
+  catch (e) { AUDIO.errors.push(String(e)); }
+}
+// ===========================================================================
+//  BULLETS, PLAYER SHOTS, SPARKS
+//  Enemy bullets always start at the sprite that fired them and then move on
+//  rails: no bullet is ever created on top of the player, and no bullet is
+//  deleted mid-air except by a visible "split" flash, a graze-free death
+//  shockwave, or leaving the screen.
+// ===========================================================================
+const BTYPE = {
+  doll: { spr: 'bDoll', r: 5.0 },
+  dollBig: { spr: 'bDollBig', r: 8.5 },
+  rice: { spr: 'bRice', r: 2.8 },
+  orb: { spr: 'bOrb', r: 4.0 },
+  star: { spr: 'bStar', r: 5.0 },
+  note: { spr: 'bNote', r: 4.6 },
+  shard: { spr: 'bShard', r: 3.8 },
+  ring: { spr: 'bRing', r: 6.6 },
+  petal: { spr: 'bPetal', r: 3.6 },
+};
+// every bullet carries the same little data shape so the pool-free
+// swap-pop array stays uniform
+function mkBullet(type, x, y, vx, vy) {
+  return {
+    t: type, x: x, y: y, vx: vx, vy: vy, r: BTYPE[type].r,
+    age: 0, life: 0, curve: 0, accel: 1, bounce: 0, hitWall: 0,
+    split: null, grazed: false, hold: 0, alpha: 1, big: false,
+  };
+}
+let bulletsSpawned = 0;
+function pushBullet(b) {
+  if (bullets.length > 2400) return b;   // never happens in practice; safety valve
+  bullets.push(b);
+  bulletsSpawned++;
+  return b;
+}
+function fire(x, y, ang, speed, type, opt) {
+  const b = mkBullet(type, x, y, Math.cos(ang) * speed, Math.sin(ang) * speed);
+  if (opt) for (const k in opt) b[k] = opt[k];
+  return pushBullet(b);
+}
+function fireRing(x, y, n, speed, type, opt) {
+  const start = (opt && opt.start) || 0;
+  for (let i = 0; i < n; i++) fire(x, y, start + i * TAU / n, speed, type, opt);
+}
+function fireFan(x, y, ang, n, spread, speed, type, opt) {
+  for (let i = 0; i < n; i++) {
+    const a = ang + (n === 1 ? 0 : (i / (n - 1) - 0.5) * spread);
+    fire(x, y, a, speed, type, opt);
+  }
+}
+function aimAt(x, y) { return Math.atan2(player.y - y, player.x - x); }
+function fireAimedFan(x, y, n, spread, speed, type, opt) {
+  fireFan(x, y, aimAt(x, y), n, spread, speed, type, opt);
+}
+// a horizontal wall of bullets that falls with a gap the player must reach
+function fireCurtain(y, speed, type, gapX, gapW, spacing, opt) {
+  for (let x = 16; x <= VIEW_W - 16; x += spacing) {
+    if (Math.abs(x - gapX) < gapW / 2) continue;
+    fire(x, y, PI / 2, speed, type, opt);
+  }
+}
+
+function splitBullet(b) {
+  const s = b.split;
+  for (let i = 0; i < s.n; i++) {
+    const a = (s.start || 0) + i * TAU / s.n;
+    fire(b.x, b.y, a, s.speed, s.type, { life: s.life || 0 });
+  }
+  addRing(b.x, b.y, b.r, b.r + 26, 16, PAL.rim);
+  for (let i = 0; i < 5; i++) {
+    const a = i * TAU / 5 + 0.3;
+    addSpark(b.x, b.y, Math.cos(a) * 1.6, Math.sin(a) * 1.6, PAL.goldL, 14);
+  }
+}
+
+function removeBullet(i) {
+  const last = bullets.length - 1;
+  bullets[i] = bullets[last];
+  bullets.pop();
+}
+
+function updateBullets() {
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.age++;
+    if (b.hold > 0) { b.hold--; continue; }
+    if (b.curve) {
+      const c = Math.cos(b.curve), s = Math.sin(b.curve);
+      const vx = b.vx * c - b.vy * s, vy = b.vx * s + b.vy * c;
+      b.vx = vx; b.vy = vy;
+    }
+    if (b.accel !== 1) { b.vx *= b.accel; b.vy *= b.accel; }
+    b.x += b.vx; b.y += b.vy;
+    if (b.bounce > 0) {
+      const l = 8 + b.r, r2 = VIEW_W - 8 - b.r;
+      if (b.x < l) { b.x = l; b.vx = Math.abs(b.vx); b.bounce--; b.hitWall = 8; }
+      else if (b.x > r2) { b.x = r2; b.vx = -Math.abs(b.vx); b.bounce--; b.hitWall = 8; }
+    }
+    if (b.hitWall > 0) b.hitWall--;
+    if (b.split && b.age === b.split.at) {
+      splitBullet(b);
+      removeBullet(i);
+      continue;
+    }
+    if (b.life && b.age >= b.life) { removeBullet(i); continue; }
+    if (b.x < -46 || b.x > VIEW_W + 46 || b.y < -60 || b.y > VIEW_H + 60) { removeBullet(i); continue; }
+  }
+}
+
+function renderBullets(g) {
+  for (let i = 0; i < bullets.length; i++) {
+    const b = bullets[i];
+    const spr = BTYPE[b.t].spr;
+    const s = SPR[spr];
+    if (!s) continue;
+    g.drawImage(s, Math.round(b.x - s.width / 2), Math.round(b.y - s.height / 2));
+    // a wall-bounce flash so bouncing bullets stay explainable
+    if (b.hitWall > 0) {
+      g.fillStyle = css(PAL.cream, b.hitWall / 16);
+      g.fillRect(Math.round(b.x) - 2, Math.round(b.y) - 8, 4, 16);
+    }
+  }
+}
+
+// ---- player shots --------------------------------------------------------
+function fireShot(x, y, vx, vy, dmg, spr) {
+  shots.push({ x: x, y: y, vx: vx, vy: vy, dmg: dmg, spr: spr, r: 5 });
+}
+function updateShots() {
+  for (let i = shots.length - 1; i >= 0; i--) {
+    const s = shots[i];
+    s.x += s.vx; s.y += s.vy;
+    if (s.y < -24 || s.y > VIEW_H + 24 || s.x < -20 || s.x > VIEW_W + 20) {
+      const last = shots.length - 1; shots[i] = shots[last]; shots.pop();
+    }
+  }
+}
+function renderShots(g) {
+  for (let i = 0; i < shots.length; i++) drawSpr(g, shots[i].spr, shots[i].x, shots[i].y);
+}
+
+// ---- cosmetic particles --------------------------------------------------
+function addSpark(x, y, vx, vy, col, life) {
+  if (sparks.length > 700) return;
+  sparks.push({ x: x, y: y, vx: vx, vy: vy, col: col, life: life, max: life });
+}
+function burst(x, y, col, n, spd, life) {
+  for (let i = 0; i < n; i++) {
+    const a = i * TAU / n + 0.37;
+    const s = spd * (0.6 + dhash(i * 977 + Math.round(x) * 31 + Math.round(y) * 7) * 0.8);
+    addSpark(x, y, Math.cos(a) * s, Math.sin(a) * s, col, life);
+  }
+}
+function addRing(x, y, r0, r1, life, col) {
+  if (rings.length > 60) return;
+  rings.push({ x: x, y: y, r0: r0, r1: r1, life: life, max: life, col: col });
+}
+function updateEffects() {
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    const p = sparks[i];
+    p.x += p.vx; p.y += p.vy; p.vx *= 0.94; p.vy *= 0.94; p.life--;
+    if (p.life <= 0) { const l = sparks.length - 1; sparks[i] = sparks[l]; sparks.pop(); }
+  }
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i];
+    r.life--;
+    if (r.life <= 0) { const l = rings.length - 1; rings[i] = rings[l]; rings.pop(); }
+  }
+}
+function renderEffects(g) {
+  for (let i = 0; i < sparks.length; i++) {
+    const p = sparks[i];
+    const a = p.life / p.max;
+    g.fillStyle = css(p.col, a * 0.9);
+    const sz = a > 0.6 ? 2 : 1;
+    g.fillRect(Math.round(p.x), Math.round(p.y), sz, sz);
+  }
+  for (let i = 0; i < rings.length; i++) {
+    const r = rings[i];
+    const k = 1 - r.life / r.max;
+    const rad = lerp(r.r0, r.r1, k);
+    const n = Math.max(8, Math.round(rad * 0.5));
+    g.fillStyle = css(r.col, (1 - k) * 0.75);
+    for (let j = 0; j < n; j++) {
+      const a = j * TAU / n;
+      g.fillRect(Math.round(r.x + Math.cos(a) * rad), Math.round(r.y + Math.sin(a) * rad), 2, 2);
+    }
+  }
+}
+// ===========================================================================
+//  PLAYER  --  GUMI and her two orbiting option dolls
+//  The hitbox is a real 2.5px circle at her waist, drawn every frame as a
+//  bright dot so the player can always see exactly what has to dodge.
+// ===========================================================================
+const SHOT_PERIOD = 5;
+
+function resetPlayer() {
+  player.x = 240; player.y = 556;
+  // 4 lives: a hit costs one, GAME OVER offers Z to continue from the wave/shell
+  player.lives = 4; player.invuln = 120; player.shootCooldown = 0;
+  player.opts = [{ x: 218, y: 556 }, { x: 262, y: 556 }];
+  playerFocus = false;
+}
+
+function updatePlayer() {
+  const k = keys;
+  const up = k['arrowup'] || k['w'], down = k['arrowdown'] || k['s'];
+  const left = k['arrowleft'] || k['a'], right = k['arrowright'] || k['d'];
+  playerFocus = !!k['shift'];
+
+  const sp = playerFocus ? player.focusSpeed : player.speed;
+  let dx = (right ? 1 : 0) - (left ? 1 : 0);
+  let dy = (down ? 1 : 0) - (up ? 1 : 0);
+  if (dx && dy) { dx *= 0.7071; dy *= 0.7071; }
+  player.x = clamp(player.x + dx * sp, PLAYER_LEFT, PLAYER_RIGHT);
+  player.y = clamp(player.y + dy * sp, PLAYER_TOP, PLAYER_BOT);
+
+  // option dolls trail their slots
+  const want = playerFocus ? 12 : 26;
+  const oy = playerFocus ? -16 : -6;
+  const bob = Math.sin(currentTick * 0.085) * 1.6;
+  const slots = [
+    { x: player.x - want, y: player.y + oy + bob },
+    { x: player.x + want, y: player.y + oy - bob },
+  ];
+  for (let i = 0; i < 2; i++) {
+    const o = player.opts[i];
+    o.x += (slots[i].x - o.x) * 0.30;
+    o.y += (slots[i].y - o.y) * 0.30;
+  }
+
+  if (player.shootCooldown > 0) player.shootCooldown--;
+  if (player.invuln > 0) player.invuln--;
+  const shooting = keys['shoot'] || keys['z'] || keys[' '] || autoShoot;
+  if (shooting && player.shootCooldown <= 0) {
+    player.shootCooldown = SHOT_PERIOD;
+    fireShot(player.x - 5, player.y - 20, 0, -15, 1, 'needle');
+    fireShot(player.x + 5, player.y - 20, 0, -15, 1, 'needle');
+    fireShot(player.opts[0].x, player.opts[0].y - 12, playerFocus ? 0 : -0.85, -14, 1, 'bead');
+    fireShot(player.opts[1].x, player.opts[1].y - 12, playerFocus ? 0 : 0.85, -14, 1, 'bead');
+    sfx('shoot');
+  }
+
+  // ---- enemy bullets vs the 2.5px hitbox ---------------------------------
+  const hb = player.hitbox;
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    const ddx = b.x - player.x, ddy = b.y - player.y;
+    const d2 = ddx * ddx + ddy * ddy;
+    const hr = hb + b.r;
+    if (d2 < hr * hr) {
+      if (player.invuln <= 0 && !godMode) { playerHit(b); return; }
+    } else if (!b.grazed && player.invuln <= 0) {
+      const gr = hr + 15;
+      if (d2 < gr * gr) {
+        b.grazed = true;
+        grazeCount++; graze = grazeCount; score += 120;
+        addSpark(b.x, b.y, 0, 0, PAL.cyan, 8);
+        sfx('graze', { k: grazeCount & 7 });
+      }
+    }
+  }
+}
+
+function playerHit(src) {
+  lastHitType = src ? src.t : '?';
+  lastHitAt = src ? (Math.round(src.age) + 't@' + Math.round(src.x) + ',' + Math.round(src.y)) : '';
+  player.lives--;
+  deathCount++;
+  player.invuln = 210;
+  hitFlash = 16; screenShake = 18;
+  addRing(player.x, player.y, 8, 150, 26, PAL.cyan);
+  burst(player.x, player.y, PAL.cyan, 14, 3.4, 32);
+  sfx('hurt');
+  // the shockwave absorbs the bullets around her, so a hit does not snowball
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    const dx = b.x - player.x, dy = b.y - player.y;
+    if (dx * dx + dy * dy < 150 * 150) {
+      addSpark(b.x, b.y, -dx * 0.03, -dy * 0.03, PAL.cyan, 14);
+      removeBullet(i);
+    }
+  }
+  if (player.lives <= 0) { deathClock = 56; }
+}
+
+function renderPlayer(g) {
+  const blink = player.invuln > 0 && ((currentTick >> 2) & 1) === 0;
+  if (!blink) {
+    // thruster flame under her
+    const f = 3 + Math.round(Math.sin(currentTick * 0.5) * 1.5 + 1.5);
+    g.fillStyle = css(PAL.cyan, 0.85);
+    g.fillRect(Math.round(player.x) - 2, Math.round(player.y) + 20, 4, f);
+    g.fillStyle = css(PAL.white, 0.9);
+    g.fillRect(Math.round(player.x) - 1, Math.round(player.y) + 20, 2, Math.max(1, f - 2));
+    drawSpr(g, 'opt', player.opts[0].x, player.opts[0].y, 0.92);
+    drawSpr(g, 'opt', player.opts[1].x, player.opts[1].y, 0.92);
+    // the sprite sits a few pixels above the collision point so the reticle
+    // lands on her coat, not on her face
+    drawSpr(g, 'gumi', player.x, player.y - 5, playerFocus ? 1 : 0.96);
+  }
+}
+
+// drawn after the bullets so nothing can ever hide the hitbox
+function renderPlayerHitbox(g) {
+  const x = Math.round(player.x), y = Math.round(player.y);
+  // a tight dark seat so the reticle reads on the white coat and on bright
+  // bullet clusters, then the 3x3 white core = the 2.5px collision circle
+  g.fillStyle = css(PAL.ink, 0.92);
+  g.fillRect(x - 2, y - 2, 5, 5);
+  g.fillStyle = '#ffffff';
+  g.fillRect(x - 1, y - 1, 3, 3);
+  g.fillStyle = css(PAL.cyan, 0.95);
+  g.fillRect(x - 1, y, 1, 1); g.fillRect(x + 1, y, 1, 1);
+  g.fillRect(x, y - 1, 1, 1); g.fillRect(x, y + 1, 1, 1);
+  if (playerFocus) {
+    // rotating focus ring: 8 pips at r = 13
+    const a0 = currentTick * 0.06;
+    g.fillStyle = css(PAL.cyan, 0.85);
+    for (let i = 0; i < 8; i++) {
+      const a = a0 + i * TAU / 8;
+      g.fillRect(Math.round(x + Math.cos(a) * 13) - 1, Math.round(y + Math.sin(a) * 13) - 1, 2, 2);
+    }
+    g.fillStyle = css(PAL.pinkL, 0.5);
+    for (let i = 0; i < 4; i++) {
+      const a = -a0 + i * TAU / 4 + 0.4;
+      g.fillRect(Math.round(x + Math.cos(a) * 18), Math.round(y + Math.sin(a) * 18), 1, 1);
+    }
+  }
+  if (player.invuln > 0) {
+    const k = player.invuln / 210;
+    const pulse = Math.sin(currentTick * 0.4);
+    g.fillStyle = css(PAL.cyan, 0.3 + 0.3 * pulse * pulse);
+    for (let i = 0; i < 12; i++) {
+      const a = currentTick * 0.05 + i * TAU / 12;
+      const r = 16 + (1 - k) * 10;
+      g.fillRect(Math.round(x + Math.cos(a) * r), Math.round(y + Math.sin(a) * r), 1, 1);
+    }
+  }
+}
+// ===========================================================================
+//  ENEMIES
+//  Every enemy enters from off-screen, takes up a station, fights, and then
+//  flies off the top.  Nothing is ever created in the middle of the screen
+//  and nothing is ever deleted while it is still on it.
+// ===========================================================================
+function spawnEnemy(kind, x, y, opts) {
+  const def = ENEMY_DEFS[kind];
+  const e = {
+    kind: kind, spr: def.spr, x: x, y: y, r: def.r,
+    hp: def.hp * (opts && opts.hpMul ? opts.hpMul : 1), maxHp: def.hp * (opts && opts.hpMul ? opts.hpMul : 1),
+    t: 0, state: 'enter', tx: x, ty: y, spd: (opts && opts.spd) || 3.2,
+    life: (opts && opts.life) || 520, fireT: (opts && opts.fire0) || 26,
+    mem: {}, hitT: 0, ang: 0, flash: 0,
+  };
+  if (opts) for (const k in opts) if (k !== 'hpMul') e[k] = opts[k];
+  e.tx = (opts && opts.tx !== undefined) ? opts.tx : x;
+  e.ty = (opts && opts.ty !== undefined) ? opts.ty : y;
+  if (e.y0 === undefined) e.y0 = y;
+  entities.push(e);
+  return e;
+}
+
+// moves e toward (tx,ty); returns true when it has arrived
+function moveTo(e, tx, ty, spd) {
+  const dx = tx - e.x, dy = ty - e.y;
+  const d = Math.sqrt(dx * dx + dy * dy);
+  if (d < spd) { e.x = tx; e.y = ty; return true; }
+  e.x += dx / d * spd;
+  e.y += dy / d * spd;
+  return false;
+}
+
+// shared entry / exit scaffolding; returns false while still entering
+function enterExit(e, spd) {
+  if (e.state === 'enter') {
+    if (moveTo(e, e.tx, e.ty, spd)) { e.state = 'fight'; e.t = 0; }
+    else if (e.mem.enterFire) e.mem.enterFire(e);
+    return false;
+  }
+  if (e.state === 'exit') {
+    e.y -= spd * 1.15;
+    return false;
+  }
+  e.t++;
+  return true;
+}
+
+const ENEMY_DEFS = {
+  // --- red matryoshka: the bread-and-butter enemy, aimed fans -------------
+  doll: {
+    spr: 'doll', r: 13, hp: 26,
+    ai: function (e) {
+      if (e.orbit) {
+        // carousel: glide onto the ellipse, then orbit and fire on a shared beat
+        if (e.state === 'enter') {
+          e.mem.a = (e.mem.a === undefined) ? e.a0 : e.mem.a;
+          const tx = e.cx + Math.cos(e.mem.a) * e.orbitRx;
+          const ty = e.cy + Math.sin(e.mem.a) * e.orbitRy;
+          if (moveTo(e, tx, ty, e.spd)) { e.state = 'fight'; e.t = 0; }
+          return;
+        }
+        if (e.state === 'exit') { e.y -= e.spd * 1.15; return; }
+        e.t++;
+        if (e.t > e.life) { e.state = 'exit'; return; }
+        e.mem.a += e.orbitW;
+        e.x = e.cx + Math.cos(e.mem.a) * e.orbitRx;
+        e.y = e.cy + Math.sin(e.mem.a) * e.orbitRy;
+        if (e.t > e.fire0 && currentTick % e.fireEvery === 0) {
+          fireAimedFan(e.x, e.y + 10, 3, 0.26, 2.5, 'doll');
+          e.flash = 4;
+        }
+        return;
+      }
+      if (!enterExit(e, e.spd)) return;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.fireEvery || 78) === 0) {
+        fireAimedFan(e.x, e.y + 12, 3, 0.24, 2.45, 'doll');
+        e.flash = 4;
+      }
+    },
+  },
+  // --- violet matryoshka: slow rotating rings -----------------------------
+  dollV: {
+    spr: 'dollV', r: 13, hp: 34,
+    ai: function (e) {
+      if (!enterExit(e, e.spd)) return;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.fireEvery || 88) === 0) {
+        const k = (e.mem.ring = (e.mem.ring || 0) + 1);
+        fireRing(e.x, e.y + 8, 10, 2.05, 'orb', { start: k * 0.31 });
+        e.flash = 4;
+      }
+    },
+  },
+  // --- gold matryoshka: fast aimed needles ---------------------------------
+  dollG: {
+    spr: 'dollG', r: 13, hp: 30,
+    ai: function (e) {
+      if (!enterExit(e, e.spd)) return;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.fireEvery || 46) === 0) {
+        fireAimedFan(e.x, e.y + 12, 2, 0.12, 3.3, 'rice');
+        e.flash = 3;
+      }
+    },
+  },
+  // --- gramophone: continuous two-arm spiral -------------------------------
+  gramo: {
+    spr: 'gramo', r: 16, hp: 56,
+    ai: function (e) {
+      if (!enterExit(e, e.spd)) return;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      const every = e.fireEvery || 9;
+      if (e.t >= e.fireT && (e.t - e.fireT) % every === 0) {
+        const a = (e.mem.a = (e.mem.a === undefined ? e.ang : e.mem.a + (e.fireCurve || 0.20)));
+        const arms = e.arms || 2;
+        for (let i = 0; i < arms; i++) fire(e.x, e.y + 10, a + i * TAU / arms, e.fireSpeed || 1.9, 'doll');
+        e.flash = 2;
+      }
+    },
+  },
+  // --- sewing spool: falls a needle curtain with a moving gap --------------
+  spool: {
+    spr: 'spool', r: 14, hp: 44,
+    ai: function (e) {
+      if (!enterExit(e, e.spd)) return;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      const gapW = e.gapW || 108;
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.fireEvery || 140) === 0) {
+        const k = (e.mem.n = (e.mem.n || 0) + 1);
+        const gapX = 240 + Math.sin(k * 1.7 + (e.gapPhase || 0)) * 150;
+        fireCurtain(-16, e.fireSpeed || 1.55, 'rice', gapX, gapW, e.spacing || 30);
+        e.flash = 4;
+      }
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.aimEvery || 84) === 0) {
+        fireAimedFan(e.x, e.y + 12, 1, 0, 3.0, 'shard');
+      }
+    },
+  },
+  // --- mirror: throws bullets that bounce off the side walls ---------------
+  mirror: {
+    spr: 'mirror', r: 14, hp: 38,
+    ai: function (e) {
+      if (!enterExit(e, e.spd)) return;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.fireEvery || 104) === 0) {
+        const k = (e.mem.n = (e.mem.n || 0) + 1);
+        const side = (k & 1) ? 1 : -1;
+        // bank shot: aim at the player's mirror image across the side wall, so
+        // the bullet bounces once and comes back through the player's position
+        const wallX = side > 0 ? VIEW_W - 8 : 8;
+        const refl = clamp(2 * wallX - player.x, -260, VIEW_W + 260);
+        const a = Math.atan2(player.y - e.y, refl - e.x);
+        fire(e.x, e.y + 10, a, 2.6, 'doll', { bounce: 3 });
+        fire(e.x, e.y + 10, a + (e.spread || 0.34) * side, 2.35, 'doll', { bounce: 2 });
+        e.flash = 4;
+      }
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.ringEvery || 190) === 0) {
+        fireRing(e.x, e.y + 8, 8, 1.85, 'orb', { start: e.t * 0.01 });
+      }
+    },
+  },
+  // --- spinning top: orbits a point while spiralling ----------------------
+  top: {
+    spr: 'top', r: 13, hp: 40,
+    ai: function (e) {
+      if (e.state === 'enter') {
+        // spiral inward to the orbit radius, never popping into place
+        e.mem.a = (e.mem.a === undefined) ? (e.ang || 0) : e.mem.a + (e.orbitW || 0.017);
+        const rad = e.orbitR || 110;
+        const tx = (e.cx || 240) + Math.cos(e.mem.a) * rad;
+        const ty = (e.cy || 170) + Math.sin(e.mem.a) * rad * (e.orbitSquash || 1);
+        const d = Math.hypot(tx - e.x, ty - e.y);
+        if (d < 26) e.state = 'fight';
+        else { e.x += (tx - e.x) / d * e.spd; e.y += (ty - e.y) / d * e.spd; }
+        return;
+      }
+      if (e.state === 'exit') { e.y -= e.spd * 1.15; return; }
+      e.t++;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      e.mem.a += (e.orbitW || 0.017);
+      const rad = e.orbitR || 110;
+      e.x = (e.cx || 240) + Math.cos(e.mem.a) * rad;
+      e.y = (e.cy || 170) + Math.sin(e.mem.a) * rad * (e.orbitSquash || 1);
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.fireEvery || 9) === 0) {
+        const a = (e.mem.s = (e.mem.s === undefined ? 0 : e.mem.s + (e.fireCurve || 0.16)));
+        for (let i = 0; i < (e.arms || 2); i++) fire(e.x, e.y, a + i * TAU / (e.arms || 2), e.fireSpeed || 1.9, 'doll');
+        e.flash = 2;
+      }
+    },
+  },
+  // --- pale inner twin: sweeps across the field, quick aimed rice ---------
+  twin: {
+    spr: 'twin', r: 11, hp: 20,
+    ai: function (e) {
+      if (e.state === 'enter') { e.state = 'fight'; e.t = 0; }
+      e.t++;
+      if (e.t > e.life) { e.state = 'exit'; return; }
+      // travel along a sine path across the width
+      e.x += e.vx || 3.0;
+      e.y = e.y0 + Math.sin(e.t * 0.045) * (e.sweep || 46);
+      if (e.x < -30 || e.x > VIEW_W + 30) { e.state = 'exit'; return; }
+      if (e.t >= e.fireT && (e.t - e.fireT) % (e.fireEvery || 44) === 0) {
+        fireAimedFan(e.x, e.y, 2, 0.14, 3.0, 'rice');
+        e.flash = 3;
+      }
+    },
+  },
+};
+
+function updateEnemies() {
+  for (let i = entities.length - 1; i >= 0; i--) {
+    const e = entities[i];
+    e.flash = e.flash > 0 ? e.flash - 1 : 0;
+    if (e.hitT > 0) e.hitT--;
+    ENEMY_DEFS[e.kind].ai(e);
+    if (e.state === 'exit' && (e.y < -70 || e.x < -70 || e.x > VIEW_W + 70)) { removeEnemy(i); continue; }
+    if (e.y > VIEW_H + 90) { removeEnemy(i); continue; }
+    if (e.hp <= 0) { killEnemy(e); removeEnemy(i); continue; }
+  }
+}
+function removeEnemy(i) {
+  const last = entities.length - 1;
+  entities[i] = entities[last];
+  entities.pop();
+}
+function killEnemy(e) {
+  score += 800 + Math.round(e.maxHp * 30);
+  burst(e.x, e.y, PAL.pinkL, 12, 2.6, 26);
+  addRing(e.x, e.y, 6, 34, 14, PAL.pinkL);
+  sfx('kill');
+}
+
+function renderEnemies(g) {
+  for (let i = 0; i < entities.length; i++) {
+    const e = entities[i];
+    const bob = Math.sin((currentTick + i * 37) * 0.07) * 1.5;
+    // soft shadow under the sprite so it sits on the field
+    g.fillStyle = css(PAL.n0, 0.35);
+    for (let k = 0; k < 3; k++) {
+      const w = Math.round(e.r * 2 - k * 5);
+      g.fillRect(Math.round(e.x - w / 2), Math.round(e.y + e.r * 0.9 + k), w, 2);
+    }
+    drawSpr(g, e.spr, e.x, e.y + bob);
+    if (e.hitT > 0) drawSpr(g, e.spr, e.x, e.y + bob, 0.75);   // hit flash
+    if (e.flash > 0) {
+      g.fillStyle = css(PAL.cream, e.flash / 10);
+      g.fillRect(Math.round(e.x) - 2, Math.round(e.y) - e.r - 3, 4, 3);
+    }
+  }
+}
+// ===========================================================================
+//  STAGE WAVES  --  10 waves x 720 ticks = ticks 0..7200 (0:00 - 2:00)
+//  Every enemy enters from off-screen, fights, and leaves over the top; the
+//  next wave's enemies are already entering while the last wave's bullets are
+//  still crossing the field, so the stage never has dead air.
+// ===========================================================================
+const WAVE_LEN = 720;
+
+const WAVES = [
+  { // ---------------------------------------------------------------- W1
+    name: 'First Layer',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('doll', 110, -34, { ty: 150, spd: 3.0, life: 560, fire0: 14, fireEvery: 78 });
+        spawnEnemy('doll', 240, -34, { ty: 122, spd: 3.3, life: 560, fire0: 10, fireEvery: 78 });
+        spawnEnemy('doll', 370, -34, { ty: 150, spd: 3.0, life: 560, fire0: 14, fireEvery: 78 });
+      }
+      if (t === 250) {
+        spawnEnemy('doll', 70, -34, { ty: 196, spd: 3.5, life: 400, fire0: 18, fireEvery: 74 });
+        spawnEnemy('doll', 410, -34, { ty: 196, spd: 3.5, life: 400, fire0: 34, fireEvery: 74 });
+      }
+      if (t === 130) {
+        spawnEnemy('doll', 176, -34, { ty: 186, spd: 3.6, life: 300, fire0: 14, fireEvery: 74 });
+        spawnEnemy('doll', 304, -34, { ty: 186, spd: 3.6, life: 300, fire0: 26, fireEvery: 74 });
+      }
+      if (t === 430) {
+        spawnEnemy('doll', 152, -34, { ty: 158, spd: 3.4, life: 240, fire0: 14, fireEvery: 68 });
+        spawnEnemy('doll', 240, -34, { ty: 128, spd: 3.6, life: 240, fire0: 12, fireEvery: 68 });
+        spawnEnemy('doll', 328, -34, { ty: 158, spd: 3.4, life: 240, fire0: 14, fireEvery: 68 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W2
+    name: 'Gramophone Row',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('gramo', 108, -36, { ty: 130, spd: 3.2, life: 600, fire0: 20, fireEvery: 8, ang: 0.30, fireSpeed: 1.85, fireCurve: 0.20 });
+        spawnEnemy('gramo', 372, -36, { ty: 130, spd: 3.2, life: 600, fire0: 30, fireEvery: 8, ang: 2.10, fireSpeed: 1.85, fireCurve: 0.20 });
+      }
+      if (t === 210) {
+        spawnEnemy('gramo', 240, -36, { ty: 94, spd: 3.5, life: 400, fire0: 22, fireEvery: 9, arms: 1, ang: 1.0, fireSpeed: 1.75, fireCurve: 0.16 });
+      }
+      if (t === 430) {
+        spawnEnemy('doll', 62, -34, { ty: 176, spd: 3.5, life: 230, fire0: 16, fireEvery: 66 });
+        spawnEnemy('doll', 418, -34, { ty: 176, spd: 3.5, life: 230, fire0: 30, fireEvery: 66 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W3
+    name: 'Thread Curtains',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('spool', 84, -36, { ty: 132, spd: 3.2, life: 620, fire0: 24, fireEvery: 138, gapPhase: 0.0, gapW: 108, spacing: 30, aimEvery: 80 });
+        spawnEnemy('spool', 396, -36, { ty: 132, spd: 3.2, life: 620, fire0: 96, fireEvery: 138, gapPhase: 1.7, gapW: 108, spacing: 30, aimEvery: 80 });
+      }
+      if (t === 150) {
+        spawnEnemy('doll', 200, -34, { ty: 172, spd: 3.5, life: 290, fire0: 18, fireEvery: 72 });
+        spawnEnemy('doll', 280, -34, { ty: 172, spd: 3.5, life: 290, fire0: 30, fireEvery: 72 });
+      }
+      if (t === 470) {
+        spawnEnemy('dollG', 140, -34, { ty: 152, spd: 3.5, life: 240, fire0: 14, fireEvery: 44 });
+        spawnEnemy('dollG', 340, -34, { ty: 152, spd: 3.5, life: 240, fire0: 26, fireEvery: 44 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W4
+    name: 'Mirror Twins',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('twin', -34, 212, { vx: 2.9, sweep: 52, life: 250, fire0: 12, fireEvery: 38 });
+        spawnEnemy('twin', 514, 262, { vx: -2.9, sweep: 44, life: 250, fire0: 20, fireEvery: 38 });
+      }
+      if (t === 150) {
+        spawnEnemy('twin', -34, 300, { vx: 3.2, sweep: 40, life: 230, fire0: 12, fireEvery: 36 });
+        spawnEnemy('twin', 514, 180, { vx: -3.2, sweep: 40, life: 230, fire0: 20, fireEvery: 36 });
+      }
+      if (t === 320) {
+        spawnEnemy('mirror', 120, -36, { ty: 152, spd: 3.4, life: 340, fire0: 18, fireEvery: 92, ringEvery: 180 });
+        spawnEnemy('mirror', 360, -36, { ty: 152, spd: 3.4, life: 340, fire0: 40, fireEvery: 92, ringEvery: 180 });
+      }
+      if (t === 500) {
+        spawnEnemy('twin', -34, 336, { vx: 3.7, sweep: 36, life: 150, fire0: 12, fireEvery: 34 });
+        spawnEnemy('twin', 514, 316, { vx: -3.7, sweep: 36, life: 150, fire0: 12, fireEvery: 34 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W5
+    name: 'Bouncing Shells',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('mirror', 140, -36, { ty: 142, spd: 3.2, life: 600, fire0: 18, fireEvery: 74, ringEvery: 130 });
+        spawnEnemy('mirror', 340, -36, { ty: 142, spd: 3.2, life: 600, fire0: 54, fireEvery: 74, ringEvery: 130 });
+      }
+      if (t === 300) {
+        spawnEnemy('top', 240, -36, { cx: 240, cy: 166, orbitR: 116, orbitW: 0.019, spd: 3.0, life: 360, fire0: 22, fireEvery: 7, fireSpeed: 1.9, fireCurve: 0.15, arms: 3, ang: 0 });
+      }
+      if (t === 540) {
+        spawnEnemy('dollV', 100, -34, { ty: 122, spd: 3.5, life: 160, fire0: 12, fireEvery: 78 });
+        spawnEnemy('dollV', 380, -34, { ty: 122, spd: 3.5, life: 160, fire0: 30, fireEvery: 78 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W6
+    name: 'Carousel',
+    step: function (t) {
+      if (t === 0) {
+        for (let i = 0; i < 6; i++) {
+          spawnEnemy('doll', 240, -34, {
+            orbit: true, cx: 240, cy: 176, orbitRx: 128, orbitRy: 62, a0: i * TAU / 6, orbitW: 0.0125,
+            spd: 3.2, life: 560, fire0: 20, fireEvery: 58, burn: true,
+          });
+        }
+      }
+      if (t === 330) {
+        spawnEnemy('dollV', 240, -34, { ty: 118, spd: 3.6, life: 300, fire0: 16, fireEvery: 84 });
+      }
+      if (t === 470) {
+        spawnEnemy('dollG', 120, -34, { ty: 160, spd: 3.6, life: 200, fire0: 14, fireEvery: 46 });
+        spawnEnemy('dollG', 360, -34, { ty: 160, spd: 3.6, life: 200, fire0: 14, fireEvery: 46 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W7
+    name: 'Spiral Loom',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('top', -36, 190, { cx: 240, cy: 190, orbitR: 198, orbitSquash: 0.55, orbitW: 0.020, spd: 3.2, life: 620, fire0: 26, fireEvery: 9, fireSpeed: 1.85, fireCurve: 0.13, arms: 2, ang: 0 });
+        spawnEnemy('top', 516, 210, { cx: 240, cy: 190, orbitR: 198, orbitSquash: 0.55, orbitW: -0.020, spd: 3.2, life: 620, fire0: 34, fireEvery: 9, fireSpeed: 1.85, fireCurve: -0.13, arms: 2, ang: PI });
+      }
+      if (t === 300) {
+        spawnEnemy('twin', -34, 268, { vx: 3.4, sweep: 54, life: 190, fire0: 14, fireEvery: 44 });
+        spawnEnemy('twin', 514, 288, { vx: -3.4, sweep: 54, life: 190, fire0: 14, fireEvery: 44 });
+      }
+      if (t === 520) {
+        spawnEnemy('doll', 160, -34, { ty: 150, spd: 3.6, life: 150, fire0: 12, fireEvery: 66 });
+        spawnEnemy('doll', 320, -34, { ty: 150, spd: 3.6, life: 150, fire0: 24, fireEvery: 66 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W8
+    name: 'Nest Unfolding',
+    step: function (t) {
+      const cols = [104, 240, 376];
+      if (t === 0) for (const x of cols) spawnEnemy('doll', x, -34, { ty: 136, spd: 3.4, life: 260, fire0: 18, fireEvery: 70 });
+      if (t === 80) for (const x of cols) spawnEnemy('dollG', x, -34, { ty: 196, spd: 3.6, life: 240, fire0: 14, fireEvery: 58 });
+      if (t === 300) for (const x of cols) spawnEnemy('doll', x, -34, { ty: 148, spd: 3.6, life: 250, fire0: 16, fireEvery: 66 });
+      if (t === 430) {
+        spawnEnemy('gramo', 240, -36, { ty: 100, spd: 3.4, life: 230, fire0: 20, fireEvery: 10, ang: 0.6, fireSpeed: 1.8, fireCurve: 0.17 });
+      }
+      if (t === 560) {
+        spawnEnemy('twin', -34, 258, { vx: 3.6, sweep: 42, life: 140, fire0: 12, fireEvery: 42 });
+        spawnEnemy('twin', 514, 238, { vx: -3.6, sweep: 42, life: 140, fire0: 20, fireEvery: 42 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W9
+    name: 'Crossed Threads',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('spool', 70, -36, { ty: 120, spd: 3.2, life: 640, fire0: 22, fireEvery: 160, gapPhase: 0.6, gapW: 108, spacing: 28, aimEvery: 110 });
+        spawnEnemy('spool', 410, -36, { ty: 120, spd: 3.2, life: 640, fire0: 100, fireEvery: 160, gapPhase: 2.5, gapW: 108, spacing: 28, aimEvery: 110 });
+      }
+      if (t === 190) {
+        spawnEnemy('doll', 180, -34, { ty: 168, spd: 3.5, life: 280, fire0: 16, fireEvery: 70 });
+        spawnEnemy('doll', 300, -34, { ty: 168, spd: 3.5, life: 280, fire0: 28, fireEvery: 70 });
+      }
+      if (t === 400) {
+        spawnEnemy('mirror', 120, -36, { ty: 152, spd: 3.4, life: 280, fire0: 20, fireEvery: 104, ringEvery: 200 });
+        spawnEnemy('mirror', 360, -36, { ty: 152, spd: 3.4, life: 280, fire0: 48, fireEvery: 104, ringEvery: 200 });
+      }
+      if (t === 560) {
+        spawnEnemy('doll', 240, -34, { ty: 150, spd: 3.6, life: 120, fire0: 14, fireEvery: 62 });
+      }
+    },
+  },
+  { // ---------------------------------------------------------------- W10
+    name: 'Matryoshka Gate',
+    step: function (t) {
+      if (t === 0) {
+        spawnEnemy('gramo', 116, -36, { ty: 112, spd: 3.3, life: 620, fire0: 20, fireEvery: 10, ang: 0.2, fireSpeed: 1.85, fireCurve: 0.19 });
+        spawnEnemy('gramo', 364, -36, { ty: 112, spd: 3.3, life: 620, fire0: 32, fireEvery: 10, ang: 2.2, fireSpeed: 1.85, fireCurve: 0.19 });
+      }
+      if (t === 110) {
+        spawnEnemy('doll', 200, -34, { ty: 172, spd: 3.6, life: 300, fire0: 16, fireEvery: 66 });
+        spawnEnemy('doll', 280, -34, { ty: 172, spd: 3.6, life: 300, fire0: 26, fireEvery: 66 });
+      }
+      if (t === 250) {
+        spawnEnemy('mirror', 82, -36, { ty: 178, spd: 3.5, life: 300, fire0: 18, fireEvery: 100, ringEvery: 190 });
+        spawnEnemy('mirror', 398, -36, { ty: 178, spd: 3.5, life: 300, fire0: 42, fireEvery: 100, ringEvery: 190 });
+      }
+      if (t === 400) {
+        spawnEnemy('dollG', 160, -34, { ty: 150, spd: 3.7, life: 190, fire0: 14, fireEvery: 46 });
+        spawnEnemy('dollG', 320, -34, { ty: 150, spd: 3.7, life: 190, fire0: 14, fireEvery: 46 });
+      }
+      if (t === 520) {
+        spawnEnemy('top', 240, -36, { cx: 240, cy: 168, orbitR: 118, orbitW: 0.024, spd: 3.2, life: 150, fire0: 16, fireEvery: 8, fireSpeed: 1.95, fireCurve: 0.16, arms: 2, ang: 0 });
+      }
+    },
+  },
+];
+// ===========================================================================
+//  BOSS  --  MIKU, THE OUTER DOLL
+//  Six attacks, 10,800 ticks: Nonspell / Spell / Nonspell / Spell / Nonspell /
+//  Spell.  Each attack is a list of sub-phases; every sub-phase has its own
+//  boss motion (a "dance route") and its own fire pattern, and the boss always
+//  glides (never teleports) from the previous position into the new route.
+//  Sub-phases are visible: a chime, a sparkle ring, and a change of density.
+// ===========================================================================
+function ph(dur, x, y, fire) { return { dur: dur, x: x, y: y, fire: fire }; }
+
+const ATTACKS = [
+  // =================================================================== A1 NS
+  {
+    name: 'Layered Shells', kind: 'NS', dur: 1500, hp: 510,
+    phases: [
+      ph(1500,
+        function (t) { return 240 + Math.sin(t * 0.0135) * 150; },
+        function (t) { return 130 + Math.sin(t * 0.031) * 16; },
+        function (t, local) {
+          if (t >= 26 && t % 96 === 0) {
+            const ring = (t / 96) | 0;
+            fireRing(boss.x, boss.y + 12, 24, 1.75, 'doll', { start: (ring & 1 ? PI / 24 : 0) + t * 0.0009 });
+          }
+          if (t % 48 === 24) fireAimedFan(boss.x, boss.y + 12, 3, 0.22, 3.15, 'rice');
+          if (t % 240 === 132) fireAimedFan(boss.x, boss.y + 12, 5, 0.40, 4.3, 'shard');
+        }),
+    ],
+  },
+  // =================================================================== A2 S
+  {
+    name: 'Nested Doll Spiral', kind: 'S', dur: 2100, hp: 720,
+    phases: [
+      // P1 -- three-arm clockwise spiral
+      ph(525,
+        function (t) { return 240 + Math.sin(t * 0.0085) * 118; },
+        function (t) { return 128 + Math.sin(t * 0.023) * 14; },
+        function (t, local) {
+          if (local >= 26 && local % 6 === 0) {
+            const a = -local * 0.092;
+            for (let i = 0; i < 3; i++) fire(boss.x, boss.y + 12, a + i * TAU / 3, 2.15, 'doll');
+          }
+        }),
+      // P2 -- breather: the spiral stops, two slow rings, a soft aimed shard
+      ph(525,
+        function (t) { return 240 + Math.sin(t * 0.0085) * 56; },
+        function (t) { return 96; },
+        function (t, local) {
+          if (local === 0) fireRing(boss.x, boss.y + 12, 18, 1.05, 'orb');
+          if (local === 190) fireRing(boss.x, boss.y + 12, 14, 1.15, 'orb', { start: PI / 14 });
+          if (local % 130 === 60) fireAimedFan(boss.x, boss.y + 12, 2, 0.16, 2.6, 'shard');
+        }),
+      // P3 -- counter-rotating spiral + nesting dolls that split open
+      ph(525,
+        function (t) { return 240 + Math.cos(t * 0.011) * 126; },
+        function (t) { return 140 + Math.sin(t * 0.011) * 34; },
+        function (t, local) {
+          if (local >= 22 && local % 7 === 0) {
+            const a = PI - local * 0.10;
+            fire(boss.x, boss.y + 12, a, 2.5, 'doll');
+            fire(boss.x, boss.y + 12, a + PI, 2.5, 'doll');
+          }
+          if (local >= 40 && local % 145 === 0) {
+            fireFan(boss.x, boss.y + 12, PI / 2, 2, 0.55, 1.15, 'dollBig',
+              { split: { at: 78, n: 5, speed: 1.6, type: 'shard', start: local * 0.01 } });
+          }
+        }),
+      // P4 -- tempo change: the spiral flips direction every 60 ticks
+      ph(525,
+        function (t) { return 240 + Math.sin(t * 0.014) * 140; },
+        function (t) { return 134 + Math.sin(t * 0.028) * 28; },
+        function (t, local) {
+          if (local >= 18 && local % 6 === 0) {
+            const dir = ((local / 60) | 0) % 2 ? 1 : -1;
+            boss.mem.a = (boss.mem.a === undefined ? 0 : boss.mem.a + dir * 0.11 * 6);
+            for (let i = 0; i < 4; i++) fire(boss.x, boss.y + 12, boss.mem.a + i * TAU / 4, 2.0, 'doll');
+          }
+          if (local % 175 === 90) fireRing(boss.x, boss.y + 12, 12, 1.5, 'star', { start: local * 0.006 });
+        }),
+    ],
+  },
+  // =================================================================== A3 NS
+  {
+    name: 'Spool Tension', kind: 'NS', dur: 1500, hp: 520,
+    phases: [
+      ph(1500,
+        function (t) { return 240 + Math.sin(t * 0.021) * 130; },
+        function (t) { return 118 + Math.sin(t * 0.05) * 8; },
+        function (t, local) {
+          if (t % 46 === 22) fireAimedFan(boss.x, boss.y + 12, 4, 0.26, 3.15, 'rice');
+          if (t % 170 === 85) {
+            // two threads drop in from above the field, 30px apart
+            for (let k = 0; k < 4; k++) {
+              fire(boss.x - 104, -18 - k * 30, PI / 2, 1.85, 'rice');
+              fire(boss.x + 104, -18 - k * 30, PI / 2, 1.85, 'rice');
+            }
+          }
+          if (t % 320 === 160) fireRing(boss.x, boss.y + 12, 10, 1.65, 'star', { start: t * 0.004 });
+        }),
+    ],
+  },
+  // =================================================================== A4 S
+  {
+    name: 'Mirror Dolls: Pas de Deux', kind: 'S', dur: 2100, hp: 720,
+    mirror: true,
+    phases: [
+      // P1 -- two mirrored fans sweep a corridor down the middle
+      ph(525,
+        function (t) { return 240 + Math.sin(t * 0.019) * 96; },
+        function (t) { return 132 + Math.cos(t * 0.019) * 18; },
+        function (t, local) {
+          if (t % 20 === 0) {
+            const a = 0.62 + 0.42 * Math.sin(t * 0.021);
+            fireFan(boss.x, boss.y + 12, PI / 2 + a, 3, 0.13, 2.3, 'doll');
+            fireFan(VIEW_W - boss.x, boss.y + 12, PI / 2 - a, 3, 0.13, 2.3, 'doll');
+          }
+        }),
+      // P2 -- breather: the two images arc past each other, two slow rings
+      ph(525,
+        function (t) { return 240 + Math.cos(t * 0.016) * 110; },
+        function (t) { return 120 + Math.sin(t * 0.02) * 22; },
+        function (t, local) {
+          if (local === 0) fireRing(boss.x, boss.y + 12, 16, 1.10, 'orb');
+          if (local === 200) fireRing(VIEW_W - boss.x, boss.y + 12, 14, 1.15, 'orb', { start: PI / 14 });
+          if (local % 90 === 40) {
+            fireAimedFan(boss.x, boss.y + 12, 2, 0.14, 2.7, 'shard');
+            fireAimedFan(VIEW_W - boss.x, boss.y + 12, 2, 0.14, 2.7, 'shard');
+          }
+        }),
+      // P3 -- the mirror wall: a falling curtain with one moving gap
+      ph(525,
+        function (t) { return 240 + Math.sin(t * 0.012) * 34; },
+        function (t) { return 88; },
+        function (t, local) {
+          if (local % 175 === 0 && local < 300) {
+            const gapX = 240 + Math.sin(local * 0.026 + 1.0) * 140;
+            fireCurtain(-16, 1.3, 'doll', gapX, 124, 27);
+          }
+          if (local % 105 === 50) fireAimedFan(VIEW_W - boss.x, boss.y + 12, 2, 0.16, 2.6, 'rice');
+        }),
+      // P4 -- swap sides on the beat with crossing diagonal fans
+      ph(525,
+        function (t) { return 240 + Math.sin(t * 0.031) * 120; },
+        function (t) { return 126 + Math.sin(t * 0.062) * 16; },
+        function (t, local) {
+          if (local >= 36 && t % 26 === 0) {
+            fireFan(boss.x, boss.y + 12, PI / 2 - 0.55, 2, 0.10, 2.3, 'note');
+            fireFan(VIEW_W - boss.x, boss.y + 12, PI / 2 + 0.55, 2, 0.10, 2.3, 'note');
+          }
+          if (local % 175 === 90) fireRing(boss.x, boss.y + 12, 12, 1.5, 'star', { start: local * 0.01 });
+        }),
+    ],
+  },
+  // =================================================================== A5 NS
+  {
+    name: 'Gramophone Overload', kind: 'NS', dur: 1500, hp: 520,
+    phases: [
+      ph(1500,
+        function (t) { return 240 + Math.sin(t * 0.016) * 70; },
+        function (t) { return 128 + Math.sin(t * 0.05) * 10; },
+        function (t, local) {
+          if (t % 54 === 24) fireAimedFan(boss.x, boss.y + 12, 4, 0.32, 2.95, 'note');
+          if (t % 92 === 50) {
+            const side = ((t / 100) | 0) & 1 ? 1 : -1;
+            const wallX = side > 0 ? VIEW_W - 8 : 8;
+            const refl = clamp(2 * wallX - player.x, -260, VIEW_W + 260);
+            const a = Math.atan2(player.y - boss.y - 12, refl - boss.x);
+            fire(boss.x, boss.y + 12, a, 2.6, 'doll', { bounce: 3 });
+            fire(boss.x, boss.y + 12, a + 0.30 * side, 2.35, 'doll', { bounce: 2 });
+          }
+          if (t % 160 === 100) fireRing(boss.x, boss.y + 12, 16, 1.6, 'orb', { start: t * 0.003 });
+        }),
+    ],
+  },
+  // =================================================================== A6 S
+  {
+    name: 'All Layers Open', kind: 'S', dur: 2100, hp: 740,
+    phases: [
+      // P1 -- slow shell walls + a two-arm note spiral
+      ph(420,
+        function (t) { return 240 + Math.sin(t * 0.013) * 120; },
+        function (t) { return 130 + Math.sin(t * 0.03) * 12; },
+        function (t, local) {
+          if (local >= 40 && local % 120 === 0) {
+            fireRing(boss.x, boss.y + 12, 32, 1.55, 'doll', { start: local * 0.0022 });
+          }
+          if (local >= 30 && local % 10 === 0) {
+            const a = local * 0.055;
+            fire(boss.x, boss.y + 12, a, 1.9, 'note');
+            fire(boss.x, boss.y + 12, a + PI, 1.9, 'note');
+          }
+        }),
+      // P2 -- nesting: big shells unfold into shards
+      ph(420,
+        function (t) { return 240 + Math.cos(t * 0.014) * 90; },
+        function (t) { return 118; },
+        function (t, local) {
+          if (local >= 20 && local % 90 === 0 && local < 240) {
+            fireFan(boss.x, boss.y + 12, PI / 2, 7, 1.1, 1.28, 'dollBig',
+              { split: { at: 76, n: 5, speed: 1.55, type: 'shard', start: local * 0.01 } });
+          }
+          if (local % 45 === 20) fireAimedFan(boss.x, boss.y + 12, 3, 0.20, 3.05, 'rice');
+        }),
+      // P3 -- breather: quiet rise, two slow rings
+      ph(420,
+        function (t) { return 240; },
+        function (t) { return 86; },
+        function (t, local) {
+          if (local === 60) fireRing(boss.x, boss.y + 12, 20, 1.2, 'orb');
+          if (local === 250) fireRing(boss.x, boss.y + 12, 20, 1.25, 'orb', { start: PI / 20 });
+          if (local > 320 && local % 130 === 0) fireAimedFan(boss.x, boss.y + 12, 2, 0.14, 2.7, 'shard');
+        }),
+      // P4 -- both hands of the dance at once
+      ph(420,
+        function (t) { return 240 + Math.sin(t * 0.026) * 136; },
+        function (t) { return 132 + Math.sin(t * 0.052) * 26; },
+        function (t, local) {
+          if (local >= 20 && local % 8 === 0) {
+            const a = local * 0.06;
+            for (let i = 0; i < 2; i++) {
+              fire(boss.x, boss.y + 12, a + i * PI, 2.05, 'doll');
+              fire(boss.x, boss.y + 12, -a + i * PI + 0.4, 2.05, 'doll');
+            }
+            fire(boss.x, boss.y + 12, PI / 2 + Math.sin(local * 0.05) * 0.5, 2.6, 'rice');
+          }
+          if (local % 150 === 90) fireRing(boss.x, boss.y + 12, 18, 1.55, 'star', { start: local * 0.008 });
+        }),
+      // P5 -- the final layer: tightest spiral + ricochets + a closing ring
+      ph(420,
+        function (t) { return 240 + Math.cos(t * 0.031) * 110; },
+        function (t) { return 126 + Math.cos(t * 0.062) * 20; },
+        function (t, local) {
+          if (local >= 16 && local % 5 === 0) {
+            const a = local * 0.075;
+            for (let i = 0; i < 3; i++) fire(boss.x, boss.y + 12, a + i * TAU / 3, 2.25, 'doll');
+          }
+          // a second, counter-rotating hand closes the lanes
+          if (local >= 40 && local % 9 === 0) {
+            const a = -local * 0.06 + 0.7;
+            fire(boss.x, boss.y + 12, a, 2.0, 'orb');
+            fire(boss.x, boss.y + 12, a + PI, 2.0, 'orb');
+          }
+          if (local % 48 === 20) {
+            const a = Math.atan2(player.y - boss.y, (boss.x < 240 ? VIEW_W - 30 : 30) - boss.x);
+            fire(boss.x, boss.y + 12, a, 2.35, 'orb', { bounce: 3 });
+            fire(boss.x, boss.y + 12, a + 0.4, 2.1, 'orb', { bounce: 2 });
+          }
+          if (local % 150 === 90) fireRing(boss.x, boss.y + 12, 26, 1.72, 'doll', { start: local * 0.003 });
+        }),
+    ],
+  },
+];
+
+const BOSS_TOTAL = (function () {
+  let n = 0;
+  for (const a of ATTACKS) n += a.dur;
+  return n;
+})();
+
+function bossBody() { return { x: boss.x, y: boss.y + 10, r: 27 }; }
+
+function startAttack(i) {
+  const atk = ATTACKS[i];
+  boss.phase = i;
+  boss.timer = 0;
+  boss.hp = atk.hp;
+  boss.maxHp = atk.hp;
+  boss.mem = {};
+  boss.phKey = -1;
+  boss.mirror = !!atk.mirror;
+  currentAttackName = atk.name;
+  attackDecl = 96;
+  bannerText = (atk.kind === 'S' ? 'SPELL CARD' : 'NONSPELL') + ' - ' + atk.name.toUpperCase();
+  bannerTimer = 130;
+  bannerKind = atk.kind === 'S' ? 2 : 1;
+  sfx('spell');
+  addRing(boss.x, boss.y, 12, 110, 26, atk.kind === 'S' ? PAL.gold : PAL.pinkL);
+  burst(boss.x, boss.y, atk.kind === 'S' ? PAL.goldL : PAL.pinkL, 14, 2.4, 30);
+  audioSetTrack(i === 5 ? 'final' : 'boss');
+}
+
+function updateBoss() {
+  const atk = ATTACKS[boss.phase];
+  const t = boss.timer;
+
+  // ---- which sub-phase are we in, and how far into it? -------------------
+  let phIdx = 0, local = t, sum = 0;
+  for (let i = 0; i < atk.phases.length; i++) {
+    if (t >= sum && t < sum + atk.phases[i].dur) { phIdx = i; local = t - sum; break; }
+    sum += atk.phases[i].dur;
+    phIdx = i; local = t - sum;
+  }
+  const key = boss.phase * 16 + phIdx;
+  if (boss.phKey !== key) {
+    boss.phKey = key;
+    boss.px = boss.x; boss.py = boss.y;
+    boss.mem = {};
+    if (phIdx > 0) {
+      sfx('phase');
+      addRing(boss.x, boss.y, 8, 60, 20, PAL.goldL);
+      burst(boss.x, boss.y, PAL.goldL, 8, 1.8, 20);
+    }
+  }
+  const P = atk.phases[phIdx];
+  // glide from where the boss was to the new route (never a teleport)
+  const k = smoothstep(local / 52);
+  boss.x = clamp(lerp(boss.px, P.x(t), k), 46, VIEW_W - 46);
+  boss.y = clamp(lerp(boss.py, P.y(t), k), 112, 320);   // never under the HUD plate
+
+  // mirrored second image for A4
+  if (atk.mirror) {
+    bossMirror.on = true;
+    bossMirror.x = VIEW_W - boss.x;
+    bossMirror.y = boss.y;
+  } else {
+    bossMirror.on = false;
+  }
+
+  P.fire(t, local);
+
+  boss.timer++;
+  if (attackDecl > 0) attackDecl--;
+
+  // ---- end of the attack: HP emptied, or the countdown hit zero ----------
+  if (boss.hp <= 0 || boss.timer >= atk.dur) {
+    const broken = boss.hp <= 0;
+    boss.hp = Math.max(0, boss.hp);
+    if (broken) {
+      // a shell actually broken open (not just timed out) is worth celebrating
+      score += 4000 + Math.round(atk.dur * 3);
+      bannerText = 'SHELL BROKEN - ' + atk.name.toUpperCase();
+      bannerTimer = 96; bannerKind = 3;
+      sfx('kill');
+      addRing(boss.x, boss.y, 10, 180, 30, PAL.goldL);
+      burst(boss.x, boss.y, PAL.goldL, 18, 3.0, 34);
+      screenShake = 8;
+    } else {
+      bannerText = 'SHELL HELD - ' + atk.name.toUpperCase();
+      bannerTimer = 80; bannerKind = 3;
+    }
+    if (boss.phase >= ATTACKS.length - 1) {
+      endBossFight();
+    } else {
+      startAttack(boss.phase + 1);
+    }
+  }
+}
+
+function endBossFight() {
+  boss.active = false;
+  gameState = 'clear';
+  clearClock = 0;
+  bossMirror.on = false;
+  score += 20000 + player.lives * 10000;
+  sfx('bossdown');
+  audioSetTrack('clear');
+  burst(boss.x, boss.y, PAL.goldL, 24, 3.4, 50);
+  addRing(boss.x, boss.y, 14, 220, 40, PAL.goldL);
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    addSpark(bullets[i].x, bullets[i].y, 0, -1.2, PAL.goldL, 20);
+    removeBullet(i);
+  }
+}
+
+// ---- render -------------------------------------------------------------
+function renderBoss(g) {
+  if (gameState !== 'boss' && !dialogueState.active) return;
+  if (!boss.active && gameState === 'boss') return;
+  const bob = Math.sin(currentTick * 0.05) * 3;
+  const y = boss.y + bob;
+
+  // aura: concentric hard-pixel discs behind the doll (a glow, never a box)
+  for (let i = 0; i < 4; i++) {
+    const r = 46 - i * 9;
+    glowDisc(g, boss.x, y, r, i < 2 ? PAL.violet : PAL.tealDD, 0.05 + i * 0.035);
+  }
+  if (bossMirror.on) {
+    drawSpr(g, 'miku', bossMirror.x, y, 0.55);
+    g.fillStyle = css(PAL.blueL, 0.25);
+    g.fillRect(Math.round(bossMirror.x - 26), Math.round(y - 30), 52, 60);
+  }
+  drawSpr(g, 'miku', boss.x, y);
+  if (bossDrag > 0) {
+    bossDrag--;
+    drawSpr(g, 'miku', boss.x, y, 0.5);
+  }
+  if (attackDecl > 0 && (currentTick & 4)) {
+    g.fillStyle = css(PAL.cream, 0.55);
+    g.fillRect(Math.round(boss.x - 10), Math.round(y - 34), 20, 2);
+  }
+}
+// ===========================================================================
+//  DIALOGUE  --  10 lines between GUMI (the diver) and MIKU (the outer doll).
+//  The scene freezes the level clock (the base engine returns before
+//  stageTime++ while dialogueState.active).  Lines type on, Z / Space / Enter
+//  finishes and advances the line, and a line advances by itself a moment
+//  after it has finished typing, so the scene can neither stall nor be
+//  skipped by accident.
+// ===========================================================================
+const DIALOGUE = [
+  { who: 'miku', text: "So the diver made it all the way down. Welcome to the innermost layer, little GUMI." },
+  { who: 'gumi', text: "Three shells, four shells, all humming the same tune. Of course I came - the noise was driving me up the wall." },
+  { who: 'miku', text: "Every doll I open holds a smaller one. Every shell I crack sings a note higher than the last." },
+  { who: 'gumi', text: "And the smallest one is you? Cute. That sounds like a very tidy excuse." },
+  { who: 'miku', text: "It is not an excuse. It is a chord. You have been humming it since the very first layer." },
+  { who: 'gumi', text: "Sure I have. My headphones will not stop ringing, so let us see if you dance as well as you rhyme." },
+  { who: 'miku', text: "Then spin with me - one, two, one, two. Lose the beat and the seam splits right open." },
+  { who: 'gumi', text: "Do not worry about me. I brought two little dolls of my own to keep time." },
+  { who: 'miku', text: "Then open wide, diver! Every layer at once - the outer shell and the innermost me!" },
+  { who: 'gumi', text: "Twelve layers and all of them loud. Fine. Let us dance." },
+];
+const DIALOG_CPS = 0.62;     // characters revealed per tick
+const DIALOG_HOLD = 80;      // ticks to wait after a line has fully typed
+
+let advLatch = false;
+
+function startDialogue() {
+  dialogueState.active = true;
+  dialogueState.lineIndex = 0;
+  dialogueState.timer = 0;
+  dialogueState.lines = DIALOGUE;
+  gameState = 'dialogue';
+  currentAttackName = 'Dialogue';
+  boss.x = 240; boss.y = 132; boss.active = false;
+  // the field folds away: every bullet becomes a spark, never a silent delete
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    addSpark(bullets[i].x, bullets[i].y, 0, -1.4, PAL.tealL, 22);
+    removeBullet(i);
+  }
+  entities.length = 0;
+  shots.length = 0;
+  audioSetTrack('dialogue');
+  bannerTimer = 0;
+}
+
+function dialogueChars(idx) {
+  const line = DIALOGUE[idx];
+  return Math.min(line.text.length, Math.floor(dialogueState.timer * DIALOG_CPS));
+}
+
+function updateDialogueTick() {
+  dialogueState.timer++;
+  const line = DIALOGUE[dialogueState.lineIndex];
+  const typeTicks = Math.ceil(line.text.length / DIALOG_CPS);
+  const adv = !!(keys['z'] || keys[' '] || keys['enter']);
+  const fresh = adv && !advLatch;
+  advLatch = adv;
+  const shown = Math.floor(dialogueState.timer * DIALOG_CPS);
+
+  if (fresh && shown < line.text.length) {          // first press: finish typing
+    dialogueState.timer = typeTicks;
+    return;
+  }
+  if (fresh || dialogueState.timer >= typeTicks + DIALOG_HOLD) {
+    dialogueState.lineIndex++;
+    dialogueState.timer = 0;
+    if (dialogueState.lineIndex >= DIALOGUE.length) {
+      dialogueState.active = false;
+      startBossFight();
+    } else {
+      sfx('item');
+    }
+  }
+}
+
+function startBossFight() {
+  gameState = 'boss';
+  boss.active = true;
+  stageTime = BOSS_START;      // the level clock resumes at 2:00
+  attackIndex = 0;
+  startAttack(0);
+}
+
+function wrapText(str, maxChars) {
+  const out = [];
+  let cur = '';
+  const words = str.split(' ');
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (cur.length === 0) cur = w;
+    else if (cur.length + 1 + w.length <= maxChars) cur += ' ' + w;
+    else { out.push(cur); cur = w; }
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+function renderDialogue(g) {
+  const line = DIALOGUE[dialogueState.lineIndex];
+  if (!line) return;
+  const isMiku = line.who === 'miku';
+  const px = 16, py = 400, pw = 448, ph = 200;
+
+  // semi-transparent panel
+  g.fillStyle = 'rgba(10,6,20,0.55)';
+  g.fillRect(px - 4, py - 4, pw + 8, ph + 8);
+  g.fillStyle = 'rgba(14,9,28,0.78)';
+  g.fillRect(px, py, pw, ph);
+  g.fillStyle = css(isMiku ? PAL.teal : PAL.mint, 0.95);
+  g.fillRect(px, py, pw, 2);
+  g.fillRect(px, py + ph - 2, pw, 2);
+  g.fillStyle = css(PAL.ink3, 0.9);
+  g.fillRect(px, py + 2, 1, ph - 4);
+  g.fillRect(px + pw - 1, py + 2, 1, ph - 4);
+
+  // portrait: the same sprite as in the fight, scaled up crisply
+  const cx = px + 60, cy = py + 104;
+  const sc = isMiku ? 1.45 : 2.35;
+  const spr = SPR[isMiku ? 'miku' : 'gumi'];
+  if (spr) {
+    g.fillStyle = css(isMiku ? PAL.tealDD : PAL.mintDD, 0.45);
+    g.fillRect(Math.round(cx - 46), Math.round(cy - 66), 92, 132);
+    const w = Math.round(spr.width * sc), h = Math.round(spr.height * sc);
+    g.drawImage(spr, Math.round(cx - w / 2), Math.round(cy - h / 2), w, h);
+  }
+
+  // name plate: name on the first row, role under it
+  const nameX = px + 6, nameY = py + 6;
+  g.fillStyle = css(isMiku ? PAL.tealD : PAL.mintDD, 0.95);
+  g.fillRect(nameX, nameY, 76, 30);
+  drawText(g, isMiku ? 'MIKU' : 'GUMI', nameX + 6, nameY + 4, '#fff3d6', 2);
+  drawText(g, isMiku ? 'OUTER DOLL' : 'DIVER', nameX + 6, nameY + 21, css(PAL.cream), 1);
+
+  // body text, typed on, wrapped to 27 columns
+  const shown = dialogueChars(dialogueState.lineIndex);
+  const full = line.text;
+  const visible = full.slice(0, shown);
+  const rows = wrapText(full, 27);
+  const tx = px + 124;
+  let ty = py + 44;
+  let left = visible.length;
+  for (let i = 0; i < rows.length && left > 0; i++) {
+    drawText(g, rows[i].slice(0, left), tx, ty, '#f6f0ff', 2);
+    left -= rows[i].length + 1;
+    ty += 22;
+  }
+  // caret while typing, advance prompt when the line is done
+  if (shown < full.length) {
+    if ((currentTick >> 3) & 1) {
+      const row = Math.min(rows.length - 1, Math.floor(visible.length / 27));
+      g.fillStyle = '#8ff4e8';
+      g.fillRect(tx + 2, py + 44 + row * 22 + 17, 8, 2);
+    }
+  } else {
+    const blink = (currentTick >> 4) & 1;
+    drawTextR(g, 'Z >', px + pw - 12, py + ph - 26, blink ? '#ffd75e' : '#c8912a', 2);
+  }
+  drawTextR(g, (dialogueState.lineIndex + 1) + '/' + DIALOGUE.length, px + pw - 12, py + 10, css(PAL.grey), 1);
+}
+// ===========================================================================
+//  BACKGROUND
+//  One baked 480x640 layer per scene, painted once at boot with hard pixels.
+//  Each scene has its own motif (nested shells, spiral, threads, mirror
+//  lattice, sound waves, doll wallpaper) so the six boss attacks never look
+//  alike, and every one is kept dark and low-contrast so bullets read.
+// ===========================================================================
+const BG_STAGE = 0, BG_QUIET = 7;
+const BAKED_BG = [];
+let BG_READY = false;
+
+const BG_BANDS = [
+  [0x25, 0x15, 0x45], [0x20, 0x12, 0x3d], [0x1b, 0x0f, 0x35], [0x17, 0x0c, 0x2d],
+  [0x13, 0x0a, 0x25], [0x10, 0x08, 0x1e], [0x0d, 0x06, 0x18], [0x0a, 0x04, 0x12],
+];
+// per-scene motif accent added on top of the band colour (kept subtle)
+const BG_ACCENT = [
+  [0x18, 0x10, 0x30], [0x22, 0x0e, 0x28], [0x0c, 0x20, 0x22], [0x20, 0x14, 0x28],
+  [0x0e, 0x18, 0x2c], [0x24, 0x18, 0x14], [0x16, 0x0c, 0x30], [0x10, 0x14, 0x28],
+];
+
+function makeBg(kind) {
+  const a = mkArt(VIEW_W, VIEW_H);
+  const acc = BG_ACCENT[kind] || BG_ACCENT[BG_STAGE];
+  for (let y = 0; y < VIEW_H; y++) {
+    const gt = y / VIEW_H * (BG_BANDS.length - 1);
+    const b0 = Math.min(BG_BANDS.length - 1, Math.floor(gt));
+    const b1 = Math.min(BG_BANDS.length - 1, b0 + 1);
+    const frac = gt - b0;
+    const c0 = BG_BANDS[b0], c1 = BG_BANDS[b1];
+    for (let x = 0; x < VIEW_W; x++) {
+      // 2x2 ordered dither between bands
+      const thr = ((((x >> 1) & 1) + ((y >> 1) & 1)) * 0.5);
+      const col = frac > thr ? c1 : c0;
+      let r = col[0], g = col[1], b = col[2];
+      let motif = false;
+      switch (kind) {
+        case 0: {  // stage: nested doll shells opening above, a checkered floor below
+          const d = Math.hypot(x - 240, y + 190);
+          if (Math.abs((d % 56) - 28) < 1.2) motif = true;
+          if (y > 520) {
+            const fy = (y - 520) / 120;
+            const cell = 26 + fy * 34;
+            const ox = (x - 240) / cell + (y & 1);
+            if (Math.abs(((ox % 1) + 1) % 1 - 0.5) > 0.47) motif = true;
+          }
+          break;
+        }
+        case 1: {  // A1 shells: big concentric rings
+          const d = Math.hypot(x - 240, y - 160);
+          if (Math.abs((d % 46) - 23) < 1.4) motif = true;
+          break;
+        }
+        case 2: {  // A2 spiral
+          const dx = x - 240, dy = y - 130;
+          const d = Math.hypot(dx, dy);
+          const ang = Math.atan2(dy, dx);
+          const v = (d * 0.052 - ang * 2.4);
+          if (Math.abs(((v % 1) + 1) % 1 - 0.5) < 0.07 && d > 20) motif = true;
+          break;
+        }
+        case 3: {  // A3 threads: hanging lines of thread
+          if (x % 26 < 2) motif = true;
+          if (y % 74 < 1 && ((x / 26) | 0) % 2 === 0) motif = true;
+          break;
+        }
+        case 4: {  // A4 mirror lattice
+          if (Math.abs(x - 240) < 2) motif = true;
+          const u = x - 240;
+          if (Math.abs(((u + y) % 46 + 46) % 46 - 23) < 1.2) motif = true;
+          if (Math.abs(((u - y) % 46 + 46) % 46 - 23) < 1.2) motif = true;
+          break;
+        }
+        case 5: {  // A5 sound waves rolling up from below
+          const d = Math.hypot(x - 240, y - 760);
+          if (Math.abs((d % 48) - 24) < 1.4) motif = true;
+          break;
+        }
+        case 6: {  // A6 nested doll wallpaper
+          const rowH = 72, colW = 60;
+          const row = (y / rowH) | 0;
+          const off = (row & 1) ? colW / 2 : 0;
+          const lx = ((x + off) % colW), ly = y % rowH;
+          // nested arches: a rounded arch outline
+          const ax = lx - colW / 2, ay = ly - rowH / 2;
+          const dd = Math.hypot(ax * 0.72, ay * 0.9);
+          if (Math.abs((dd % 15) - 7.5) < 1.3) motif = true;
+          break;
+        }
+        default: { // quiet: soft rings and a few dust motes
+          const d = Math.hypot(x - 240, y - 300);
+          if (Math.abs((d % 88) - 44) < 1.2) motif = true;
+          break;
+        }
+      }
+      if (motif) { r += acc[0]; g += acc[1]; b += acc[2]; }
+      // vignette keeps the middle of the field the brightest place to look
+      const vx = (x - 240) / 240, vy = (y - 320) / 320;
+      const vig = 1 - Math.min(0.5, (vx * vx + vy * vy) * 0.26);
+      aSet(a, x, y, [Math.min(255, r * vig) | 0, Math.min(255, g * vig) | 0, Math.min(255, b * vig) | 0, 255]);
+    }
+  }
+  return a;
+}
+
+function bakeBackgrounds() {
+  if (BG_READY) return;
+  for (let k = 0; k < 8; k++) BAKED_BG[k] = bakeCanvas(makeBg(k));
+  BG_READY = true;
+}
+
+function bgKind() {
+  if (dialogueState.active) return BG_QUIET;
+  if (gameState === 'boss') return 1 + boss.phase;
+  if (gameState === 'stage') return BG_STAGE;
+  return BG_STAGE;
+}
+
+function renderBg(g) {
+  const kind = bgKind();
+  const bg = BAKED_BG[kind] || BAKED_BG[0];
+  if (bg) g.drawImage(bg, 0, 0);
+  // drifting dust motes (decorative, from a pure hash -- never from rng)
+  const t = currentTick;
+  for (let i = 0; i < 34; i++) {
+    const h = i * 977;
+    const x = (dhash(h + 1) * VIEW_W + t * (0.1 + dhash(h + 2) * 0.35)) % VIEW_W;
+    const y = (dhash(h + 3) * VIEW_H + t * (0.25 + dhash(h + 4) * 0.5)) % VIEW_H;
+    const s = 1 + ((i % 3) === 0 ? 1 : 0);
+    g.fillStyle = css(PAL.violetL, 0.10 + dhash(h + 5) * 0.16);
+    g.fillRect(x | 0, y | 0, s, s);
+  }
+}
+// ===========================================================================
+//  HUD + OVERLAYS
+//  Top plate   : current attack name, boss phase + 6 phase pips, boss HP bar,
+//                spell-card countdown (only while a boss attack is running).
+//  Bottom plate: lives (hearts + number), score, graze, level clock.
+//  Both plates are semi-transparent and sit outside the 14px the player can
+//  actually reach, so nothing dangerous is ever hidden behind them.
+// ===========================================================================
+const HUD_TOP = 64, HUD_BOT = 596;
+
+function fmtClock(ticks) {
+  const s = Math.max(0, Math.floor(ticks / 60));
+  const m = Math.floor(s / 60);
+  const ss = s % 60;
+  return m + ':' + (ss < 10 ? '0' : '') + ss;
+}
+
+function chunkyBar(g, x, y, w, h, frac, cFill, cBack) {
+  g.fillStyle = css(PAL.n0, 0.92); g.fillRect(x - 1, y - 1, w + 2, h + 2);
+  g.fillStyle = css(cBack, 0.95); g.fillRect(x, y, w, h);
+  const fw = Math.round(w * clamp(frac, 0, 1));
+  if (fw > 0) {
+    g.fillStyle = css(cFill, 1); g.fillRect(x, y, fw, h);
+    g.fillStyle = css(PAL.white, 0.30); g.fillRect(x, y, fw, 1);
+  }
+}
+
+function renderHUD(g) {
+  // ---------- top plate ----------
+  g.fillStyle = 'rgba(9,5,18,0.90)';
+  g.fillRect(0, 0, VIEW_W, HUD_TOP);
+  g.fillStyle = css(PAL.tealDD, 0.95);
+  g.fillRect(0, HUD_TOP - 2, VIEW_W, 1);
+  g.fillStyle = css(PAL.ink, 0.9);
+  g.fillRect(0, HUD_TOP - 1, VIEW_W, 1);
+
+  drawText(g, currentAttackName, 10, 6, '#ffe9c9', 2);
+
+  const inBoss = gameState === 'boss' && boss.active;
+  if (inBoss) {
+    const atk = ATTACKS[boss.phase];
+    const remain = Math.max(0, atk.dur - boss.timer);
+    const secs = (remain / 60).toFixed(1);
+    drawText(g, 'PHASE ' + (boss.phase + 1) + '/6 - ' + (atk.kind === 'S' ? 'SPELL' : 'NONSPELL'), 10, 26, css(PAL.grey), 1);
+    // six phase pips
+    for (let i = 0; i < 6; i++) {
+      const px = 152 + i * 11, py = 25;
+      g.fillStyle = css(PAL.n0, 0.9); g.fillRect(px - 1, py - 1, 10, 10);
+      if (i < boss.phase) g.fillStyle = css(PAL.tealD, 0.95);
+      else if (i === boss.phase) g.fillStyle = css(atk.kind === 'S' ? PAL.gold : PAL.pinkL, 0.95);
+      else g.fillStyle = css(PAL.n3, 0.95);
+      g.fillRect(px, py, 8, 8);
+    }
+    // spell-card countdown (only while the boss is fighting)
+    drawTextR(g, secs, VIEW_W - 10, 4, remain < 300 ? '#ff9a3c' : '#fff3d6', 2);
+    drawTextR(g, 'TIME', VIEW_W - 10, 28, css(PAL.grey), 1);
+    // boss HP
+    drawText(g, 'HP', 10, 44, css(PAL.grey), 1);
+    const frac = boss.maxHp > 0 ? boss.hp / boss.maxHp : 0;
+    chunkyBar(g, 34, 41, 372, 10, frac, atk.kind === 'S' ? PAL.pink : PAL.pinkD, PAL.n3);
+    drawTextR(g, Math.max(0, Math.round(boss.hp)) + '/' + boss.maxHp, VIEW_W - 12, 43, '#ffe9c9', 1);
+  } else {
+    drawText(g, 'WAVE ' + (Math.max(0, waveIndex) + 1) + '/10', 10, 26, css(PAL.grey), 1);
+    drawTextR(g, 'STAGE ' + fmtClock(stageTime), VIEW_W - 10, 6, '#fff3d6', 2);
+    drawTextR(g, 'TICKS ' + stageTime, VIEW_W - 10, 28, css(PAL.grey), 1);
+  }
+
+  // ---------- bottom plate ----------
+  g.fillStyle = 'rgba(9,5,18,0.90)';
+  g.fillRect(0, HUD_BOT, VIEW_W, VIEW_H - HUD_BOT);
+  g.fillStyle = css(PAL.tealDD, 0.95); g.fillRect(0, HUD_BOT, VIEW_W, 1);
+
+  // lives
+  const hearts = Math.min(4, Math.max(0, player.lives));
+  for (let i = 0; i < 4; i++) {
+    drawSpr(g, i < hearts ? 'heart' : 'heartEmpty', 20 + i * 19, HUD_BOT + 19);
+  }
+  drawText(g, 'LIVES ' + Math.max(0, player.lives), 10, HUD_BOT + 32, '#fff3d6', 1);
+
+  // score / graze
+  drawText(g, 'SCORE', 108, HUD_BOT + 8, css(PAL.grey), 1);
+  drawText(g, String(score).padStart(8, '0'), 148, HUD_BOT + 8, '#ffe9c9', 1);
+  drawText(g, 'GRAZE', 108, HUD_BOT + 24, css(PAL.grey), 1);
+  drawText(g, String(grazeCount), 148, HUD_BOT + 24, '#a4f06a', 1);
+
+  // level clock
+  drawTextR(g, fmtClock(stageTime), VIEW_W - 12, HUD_BOT + 8, '#fff3d6', 2);
+  drawTextR(g, 'LEVEL', VIEW_W - 12, HUD_BOT + 28, css(PAL.grey), 1);
+}
+
+// ---- banners -------------------------------------------------------------
+function renderBanners(g) {
+  if (bannerTimer <= 0) return;
+  const a = bannerTimer > 100 ? (120 - bannerTimer) / 20 : Math.min(1, bannerTimer / 24);
+  if (bannerKind === 2) {
+    // spell card declaration: tag + name, below the boss so it never hides her
+    g.fillStyle = css(PAL.gold, 0.30 * a);
+    g.fillRect(0, 208, VIEW_W, 44);
+    g.fillStyle = css(PAL.goldL, 0.85 * a);
+    g.fillRect(0, 208, VIEW_W, 1); g.fillRect(0, 251, VIEW_W, 1);
+    drawTextC(g, 'SPELL CARD ' + (boss.phase + 1) + '/6', VIEW_W / 2, 214, css(PAL.gold, a), 1, true, a);
+    drawTextC(g, ATTACKS[boss.phase] ? ATTACKS[boss.phase].name : '', VIEW_W / 2, 226, css(PAL.cream, a), 2, true, a);
+  } else if (bannerKind === 3) {
+    // shell broken / shell held: a short result strip
+    const held = bannerText.indexOf('HELD') >= 0;
+    g.fillStyle = css(held ? PAL.n4 : PAL.gold, 0.26 * a);
+    g.fillRect(0, 212, VIEW_W, 32);
+    g.fillStyle = css(held ? PAL.grey : PAL.goldL, 0.8 * a);
+    g.fillRect(0, 212, VIEW_W, 1); g.fillRect(0, 243, VIEW_W, 1);
+    drawTextC(g, bannerText, VIEW_W / 2, 222, css(held ? PAL.cream : PAL.goldL, a), 2, true, a);
+  } else if (bannerKind === 1) {
+    g.fillStyle = css(PAL.pink, 0.22 * a);
+    g.fillRect(0, 208, VIEW_W, 40);
+    g.fillStyle = css(PAL.pinkL, 0.8 * a);
+    g.fillRect(0, 208, VIEW_W, 1); g.fillRect(0, 247, VIEW_W, 1);
+    drawTextC(g, 'NONSPELL ' + (boss.phase + 1) + '/6', VIEW_W / 2, 214, css(PAL.pinkL, a), 1, true, a);
+    drawTextC(g, ATTACKS[boss.phase] ? ATTACKS[boss.phase].name : '', VIEW_W / 2, 226, css(PAL.cream, a), 2, true, a);
+  } else {
+    // wave banner, sliding in from the left
+    const slide = Math.min(1, (120 - bannerTimer) / 14);
+    const x = -120 + slide * 132;
+    g.fillStyle = css(PAL.tealD, 0.55 * a);
+    g.fillRect(x - 8, 78, 168, 26);
+    g.fillStyle = css(PAL.tealL, 0.9 * a);
+    g.fillRect(x - 8, 78, 168, 1); g.fillRect(x - 8, 103, 168, 1);
+    drawText(g, 'WAVE ' + (waveIndex + 1) + ' - ' + waveName, x + 2, 85, css(PAL.cream, a), 2, true, a);
+  }
+}
+
+// ---- overlays ------------------------------------------------------------
+function veil(g, alpha) {
+  g.fillStyle = 'rgba(6,3,12,' + alpha + ')';
+  g.fillRect(0, 0, VIEW_W, VIEW_H);
+}
+
+function renderTitle(g) {
+  veil(g, 0.28);
+  // frame
+  g.fillStyle = css(PAL.tealDD, 0.85);
+  g.fillRect(28, 82, 424, 2); g.fillRect(28, 296, 424, 2);
+  // title
+  const breathe = Math.sin(currentTick * 0.04) * 2;
+  drawTextC(g, 'MATRYOSHKA', VIEW_W / 2, 104 + breathe, '#ffe9c9', 4);
+  drawTextC(g, 'INNER LAYER / OUTER SHELL', VIEW_W / 2, 152, css(PAL.tealL), 2);
+  drawTextC(g, 'SEED 42 - 5:00 STAGE', VIEW_W / 2, 180, css(PAL.grey), 1);
+
+  const blink = (currentTick >> 4) & 1;
+  drawTextC(g, 'PRESS ANY KEY TO START', VIEW_W / 2, 236, blink ? '#ffd75e' : '#c8912a', 2);
+  drawTextC(g, 'GUMI  VS  MIKU, THE OUTER DOLL', VIEW_W / 2, 266, css(PAL.pinkL), 1);
+
+  // hero art at the foot of the screen (kept clear of every text line)
+  const hb = Math.sin(currentTick * 0.05) * 3;
+  g.fillStyle = 'rgba(6,3,12,0.35)';
+  g.fillRect(70, 566, 130, 4); g.fillRect(300, 566, 120, 4);
+  drawSpr(g, 'gumi', 130, 528 + hb);
+  drawSpr(g, 'opt', 96, 560 + hb * 0.6, 0.95);
+  drawSpr(g, 'opt', 164, 560 + hb * 0.6, 0.95);
+  drawSpr(g, 'miku', 356, 516 - hb);
+
+  // controls
+  const cy = 320;
+  g.fillStyle = 'rgba(9,5,18,0.72)';
+  g.fillRect(60, cy - 12, 360, 132);
+  g.fillStyle = css(PAL.tealDD, 0.9);
+  g.fillRect(60, cy - 12, 360, 1); g.fillRect(60, cy + 119, 360, 1);
+  const rows = [
+    ['ARROWS / WASD', 'MOVE'],
+    ['Z / SPACE', 'SHOOT (HOLD)'],
+    ['SHIFT', 'FOCUS: SLOW + TIGHT SHOT'],
+    ['P', 'PAUSE'],
+    ['M', 'MUTE'],
+  ];
+  for (let i = 0; i < rows.length; i++) {
+    drawText(g, rows[i][0], 78, cy + i * 16, '#a4f06a', 1);
+    drawText(g, rows[i][1], 200, cy + i * 16, '#f6f0ff', 1);
+  }
+  drawTextC(g, 'DEFEAT THE OUTER DOLL THROUGH ALL SIX SHELLS', VIEW_W / 2, cy + 100, css(PAL.pinkL), 1);
+}
+
+function renderPause(g) {
+  veil(g, 0.62);
+  drawTextC(g, 'PAUSED', VIEW_W / 2, 280, '#ffe9c9', 4);
+  drawTextC(g, 'PRESS P TO RESUME', VIEW_W / 2, 340, '#a4f06a', 2);
+  drawTextC(g, 'LEFT: MOVE   Z: SHOOT   SHIFT: FOCUS   M: MUTE', VIEW_W / 2, 372, css(PAL.grey), 1);
+}
+
+function renderOver(g) {
+  veil(g, 0.72);
+  drawTextC(g, 'GAME OVER', VIEW_W / 2, 210, '#ff5f7e', 4);
+  const where = stageTime >= 7200
+    ? 'SHELL ' + (boss.phase + 1) + ' OF 6 - ' + ATTACKS[boss.phase].name.toUpperCase()
+    : 'WAVE ' + (Math.max(0, waveIndex) + 1) + ' OF 10 - ' + (WAVES[Math.max(0, waveIndex)] ? WAVES[Math.max(0, waveIndex)].name.toUpperCase() : '');
+  drawTextC(g, where, VIEW_W / 2, 262, css(PAL.cream), 1);
+  drawTextC(g, 'SCORE ' + score + '   GRAZE ' + grazeCount, VIEW_W / 2, 300, css(PAL.grey), 1);
+  drawTextC(g, 'PRESS Z TO CONTINUE', VIEW_W / 2, 340, '#ffd75e', 2);
+  drawTextC(g, 'PRESS R TO RESTART FROM THE TOP', VIEW_W / 2, 366, '#a4f06a', 1);
+  drawTextC(g, 'OR REFRESH THE PAGE', VIEW_W / 2, 384, css(PAL.grey), 1);
+}
+
+function renderClear(g) {
+  veil(g, 0.66);
+  drawTextC(g, 'STAGE CLEARED', VIEW_W / 2, 196, '#a4f06a', 4);
+  drawTextC(g, 'EVERY SHELL OPENED', VIEW_W / 2, 248, css(PAL.cream), 2);
+  drawTextC(g, 'SCORE ' + score, VIEW_W / 2, 292, '#ffd75e', 2);
+  drawTextC(g, 'GRAZE ' + grazeCount + '   LIVES LEFT ' + Math.max(0, player.lives), VIEW_W / 2, 320, css(PAL.grey), 1);
+  drawTextC(g, 'LEVEL TIME ' + fmtClock(stageTime), VIEW_W / 2, 338, css(PAL.grey), 1);
+  drawTextC(g, 'PRESS R TO PLAY AGAIN', VIEW_W / 2, 382, '#ffd75e', 2);
+  drawTextC(g, 'OR REFRESH THE PAGE', VIEW_W / 2, 410, css(PAL.grey), 1);
+}
+// ===========================================================================
+//  MAIN  --  the update() / render() pair the base engine calls
+// ===========================================================================
+let audioPaused = false;
+let endClock = 0;
+let rLatch = false;
+let contLatch = false;
+let bgInit = false;
+
+function anyKeyDown() {
+  for (const k in keys) if (keys[k]) return true;
+  return false;
+}
+
+function resetGame() {
+  entities.length = 0; bullets.length = 0; shots.length = 0;
+  sparks.length = 0; rings.length = 0;
+  rng.state = SEED;
+  stageTime = 0; currentTick = 0;
+  score = 0; grazeCount = 0; graze = 0;
+  waveIndex = -1; waveClock = 0; waveName = WAVES[0].name;
+  attackIndex = 0; attackClock = 0; attackDecl = 0;
+  boss.active = false; boss.hp = 0; boss.maxHp = 0; boss.phase = 0; boss.timer = 0;
+  boss.x = 240; boss.y = 132; boss.phKey = -1; boss.mem = {}; boss.px = 240; boss.py = 132;
+  bossMirror.on = false;
+  dialogueState.active = false; dialogueState.lineIndex = 0; dialogueState.timer = 0;
+  dialogueState.lines = DIALOGUE;
+  currentAttackName = WAVES[0].name;
+  bannerText = ''; bannerTimer = 0; bannerKind = 0;
+  deathClock = 0; clearClock = 0; endClock = 0; screenShake = 0; hitFlash = 0;
+  deathCount = 0; playerShotClock = 0; bossDrag = 0;
+  advLatch = false; rLatch = false; contLatch = false;
+  resetPlayer();
+}
+
+// clear the field with a visible puff, never a silent delete
+function clearBulletsWithSpark(col) {
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    addSpark(bullets[i].x, bullets[i].y, 0, -1.3, col || PAL.cyan, 18);
+    removeBullet(i);
+  }
+}
+
+// GAME OVER -> continue from the wave / attack you fell on (3 lives back)
+function continueGame() {
+  player.lives = 4;
+  player.invuln = 190;
+  clearBulletsWithSpark(PAL.cyan);
+  sparks.length = 0; rings.length = 0;
+  deathClock = 0; endClock = 0; hitFlash = 0; screenShake = 0;
+  if (stageTime < BOSS_START) {
+    entities.length = 0;
+    stageTime = Math.max(0, waveIndex) * WAVE_LEN;
+    waveIndex = -1;
+    gameState = 'stage';
+    audioSetTrack('stage');
+  } else {
+    entities.length = 0;
+    gameState = 'boss';
+    boss.active = true;
+    startAttack(boss.phase);
+    stageTime = BOSS_START;
+    for (let i = 0; i < boss.phase; i++) stageTime += ATTACKS[i].dur;
+  }
+  sfx('phase');
+}
+
+function startStage() {
+  gameState = 'stage';
+  stageTime = 0;
+  currentAttackName = WAVES[0].name;
+  audioSetTrack('stage');
+  sfx('phase');
+}
+
+function updateStage() {
+  const idx = Math.floor((stageTime - 1) / WAVE_LEN);
+  const clock = (stageTime - 1) % WAVE_LEN;
+  if (idx !== waveIndex) {
+    waveIndex = idx;
+    waveName = WAVES[idx] ? WAVES[idx].name : '';
+    currentAttackName = waveName;
+    bannerText = waveName; bannerTimer = 120; bannerKind = 0;
+    sfx('wave');
+  }
+  if (idx >= 0 && idx < WAVES.length) WAVES[idx].step(clock);
+  updateEnemies();
+  if (stageTime >= STAGE_LEN) startDialogue();
+}
+
+function resolveShots() {
+  if (boss.active) {
+    const bx = boss.x, by = boss.y + 10, br = 27;
+    for (let i = shots.length - 1; i >= 0; i--) {
+      const s = shots[i];
+      const dx = s.x - bx, dy = s.y - by;
+      if (dx * dx + dy * dy < (br + 4) * (br + 4)) {
+        boss.hp -= s.dmg;
+        bossDrag = 3;
+        score += 10;
+        addSpark(s.x, s.y, 0, -1, PAL.cream, 6);
+        sfx('hit');
+        const last = shots.length - 1; shots[i] = shots[last]; shots.pop();
+      }
+    }
+    return;
+  }
+  for (let i = shots.length - 1; i >= 0; i--) {
+    const s = shots[i];
+    for (let j = entities.length - 1; j >= 0; j--) {
+      const e = entities[j];
+      const dx = s.x - e.x, dy = s.y - e.y;
+      const rr = e.r + 5;
+      if (dx * dx + dy * dy < rr * rr) {
+        e.hp -= s.dmg;
+        e.hitT = 4;
+        addSpark(s.x, s.y, 0, -1.2, PAL.cream, 6);
+        sfx('hit');
+        const last = shots.length - 1; shots[i] = shots[last]; shots.pop();
+        break;
+      }
+    }
+  }
+}
+
+function syncMusic() {
+  if (!AUDIO.ready) return;
+  let want = 'none';
+  if (gameState === 'title') want = 'title';
+  else if (dialogueState.active) want = 'dialogue';
+  else if (gameState === 'stage') want = 'stage';
+  else if (gameState === 'boss') want = (boss.phase === 5 ? 'final' : 'boss');
+  else if (gameState === 'clear') want = 'clear';
+  else if (gameState === 'over') want = 'over';
+  audioSetTrack(want);
+}
+
+function update() {
+  if (isPaused !== audioPaused) { audioPaused = isPaused; audioSuspend(isPaused); }
+  if (audioCtx && !AUDIO.ready) audioInit();
+  syncMusic();
+
+  if (isPaused || dialogueState.active) {
+    if (dialogueState.active) {
+      updateDialogueTick();
+    }
+    return;
+  }
+  advLatch = !!(keys['z'] || keys[' '] || keys['enter']);
+
+  if (gameState === 'title') {
+    currentTick++;
+    updateEffects();
+    if (anyKeyDown()) startStage();
+    return;
+  }
+  if (gameState === 'over' || gameState === 'clear') {
+    currentTick++;
+    endClock++;
+    if (keys['r'] && !rLatch) { rLatch = true; resetGame(); startStage(); return; }
+    if (!keys['r']) rLatch = false;
+    if ((keys['z'] || keys[' ']) && !contLatch) { contLatch = true; continueGame(); return; }
+    if (!(keys['z'] || keys[' '])) contLatch = false;
+    updateEffects();
+    return;
+  }
+
+  currentTick++;
+  stageTime++;
+
+  if (gameState === 'stage') updateStage();
+  else if (gameState === 'boss' && boss.active) updateBoss();
+
+  updatePlayer();
+  updateShots();
+  resolveShots();
+  updateBullets();
+  updateEffects();
+
+  if (deathClock > 0) {
+    deathClock--;
+    if (deathClock === 0 && player.lives <= 0) {
+      gameState = 'over';
+      endClock = 0;
+      sfx('over');
+    }
+  }
+  if (screenShake > 0) screenShake--;
+  if (hitFlash > 0) hitFlash--;
+  if (bannerTimer > 0) bannerTimer--;
+}
+
+function render() {
+  if (!bgInit) { bakeSprites(); bakeBackgrounds(); bgInit = true; }
+  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
+  frameCount++;
+  renderBg(ctx);
+
+  if (gameState === 'title') {
+    renderBossless();
+    renderTitle(ctx);
+    return;
+  }
+
+  const sh = screenShake > 0 ? Math.round(Math.sin(currentTick * 1.7) * (screenShake / 5)) : 0;
+  const sv = screenShake > 0 ? Math.round(Math.cos(currentTick * 2.3) * (screenShake / 6)) : 0;
+  ctx.save();
+  ctx.translate(sh, sv);
+  renderEnemies(ctx);
+  renderBoss(ctx);
+  renderShots(ctx);
+  renderPlayer(ctx);
+  renderBullets(ctx);
+  renderEffects(ctx);
+  renderPlayerHitbox(ctx);
+  ctx.restore();
+
+  renderHUD(ctx);
+  renderBanners(ctx);
+  if (dialogueState.active) renderDialogue(ctx);
+  if (gameState === 'over') renderOver(ctx);
+  if (gameState === 'clear') renderClear(ctx);
+  if (isPaused) renderPause(ctx);
+
+  if (hitFlash > 0) {
+    ctx.fillStyle = css(PAL.pink, hitFlash / 40);
+    ctx.fillRect(0, HUD_TOP, VIEW_W, HUD_BOT - HUD_TOP);
+  }
+}
+function renderBossless() { /* title: nothing else to draw */ }
+
+// ---- boot ---------------------------------------------------------------
+function initGame() {
+  ctx.imageSmoothingEnabled = false;
+  bakeSprites();
+  bakeBackgrounds();
+  bgInit = true;
+  resetGame();
+  gameState = 'title';
+  audioSetTrack('title');
+}
+initGame();
+// --- (added) extra keys: mute, audio unlock, stop arrow/space scrolling ---
+window.addEventListener('keydown', function (e) {
+  const k = e.key.toLowerCase();
+  if (k === 'm') audioSetMuted(!AUDIO.muted);
+  if (audioCtx && !AUDIO.ready) audioInit();
+  if (k === ' ' || k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright') {
+    if (e.preventDefault) e.preventDefault();
+  }
+});
+
+// --- CORE LOOP (DO NOT MODIFY) ---
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const delta = timestamp - lastTime;
+  lastTime = timestamp;
+  accumulator += delta;
+
+  while (accumulator >= TICK_MS) {
+    update();
+    accumulator -= TICK_MS;
+  }
+
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
