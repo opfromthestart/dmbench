@@ -1,0 +1,1526 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>The Lost One's Blackboard</title>
+<style>
+  body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { background: #0a0a1a; image-rendering: pixelated; box-shadow: 0 0 20px rgba(0, 255, 255, 0.2); }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640"></canvas>
+<script>
+// --- HEADER COMMENT ---
+// THE LOST ONE'S BLACKBOARD
+// A stage-4 danmaku inspired by the classroom of Neru's "The Lost One's Weeping" (sung by Kagamine Rin).
+// Player: Kagamine Len.  Boss: Kagamine Rin.  Guests: Hatsune Miku and GUMI, as doodles in the margin.
+//
+// Seed: 42. Every section reseeds `rng` from SEED, so a wave or attack is the same however you reach it.
+// Controls: Arrows/WASD (Move), Z/Space (Shoot), Shift (Focus/Slow), P (Pause)
+//           X (Red Pen, only when the gauge is full: shots erase bullets for 5 s)
+//           Title: Left/Right picks a section to practise. After a run: Z retries the section, R restarts.
+//
+// Timeline (60 ticks = 1 s; one bar of stage music = 96 ticks, one bar of boss music = 80 ticks):
+//   STAGE     ticks     0 -  8832   92 bars, ten "periods" of the school day
+//      0 bell  2 bars | 1 Homeroom  8 | 2 Arithmetic 9 | 3 Geometry 8 | 4 Penmanship 9 | 5 Drafting 9
+//      6 Roll Call  9 | 7 Trigonometry 9 | 8 Art Class 10 | 9 P.E. 8 | 10 Final Exam 9 | 2 bars to clear
+//   DIALOGUE  game clock stopped, 10 lines (Z advances; never advances before a line is fully shown)
+//   BOSS      about 8000 - 10,800 ticks: Nonspell 1200, Spell 1920, Nonspell 1200, Spell 1920, Nonspell 1200,
+//             Spell 2400 (time limits), with a short eraser wipe between attacks
+//   TOTAL     about 17,000 - 19,900 ticks (19,851 if every attack times out)
+
+/*ART*/const FR={"rollerF":[0,0,168,178],"hanamaru":[170,0,150,150],"logo":[322,0,440,150],"desks":[0,180,480,130],"redpen":[482,180,40,128],"rollerS":[524,180,196,128],"rin0":[722,180,105,120],"rin1":[829,180,105,120],"rin2":[0,312,105,120],"rin3":[107,312,105,120],"rin4":[214,312,105,120],"sheet0":[321,312,84,104],"sheet1":[407,312,84,104],"sheet2":[493,312,84,104],"miku0":[579,312,100,100],"miku1":[681,312,100,100],"miku2":[783,312,100,100],"gumi0":[885,312,100,100],"gumi1":[0,434,100,100],"gumi2":[102,434,100,100],"leg0":[204,434,16,100],"leg1":[222,434,16,100],"ruler":[240,434,28,96],"beam":[270,434,84,96],"lane":[356,434,84,96],"pencil":[442,434,26,84],"markO":[470,434,72,72],"len0":[544,434,60,70],"len1":[606,434,60,70],"len2":[668,434,60,70],"len3":[730,434,60,70],"len4":[792,434,60,70],"markX":[854,434,64,64],"setsq":[920,434,68,62],"calc":[0,536,50,58],"bell":[52,536,54,56],"pidude":[108,536,58,54],"protractor":[168,536,78,48],"ball":[248,536,46,46],"eraser":[296,536,110,46],"sharpener":[408,536,54,44],"hinge":[464,536,40,44],"big8":[506,536,40,40],"big0":[548,536,40,40],"puff0":[590,536,40,40],"puff1":[632,536,40,40],"puff2":[674,536,40,40],"plane":[716,536,46,38],"tangerine":[764,536,36,38],"big4":[802,536,34,34],"stamp":[838,536,30,30],"shot0":[870,536,14,30],"note0":[886,536,26,28],"slice0":[914,536,24,28],"note1":[940,536,26,28],"slice1":[968,536,24,28],"note2":[994,536,26,28],"slice2":[0,596,24,28],"note3":[26,596,26,28],"slice3":[54,596,24,28],"note4":[80,596,26,28],"slice4":[108,596,24,28],"note5":[134,596,26,28],"slice5":[162,596,24,28],"big2":[188,596,28,28],"n0":[218,596,27,27],"n1":[247,596,27,27],"n2":[276,596,27,27],"n3":[305,596,27,27],"n4":[334,596,27,27],"n5":[363,596,27,27],"n6":[392,596,27,27],"n7":[421,596,27,27],"n8":[450,596,27,27],"n9":[479,596,27,27],"orb0":[508,596,26,26],"x0":[536,596,26,26],"plus0":[564,596,26,26],"dash0":[592,596,26,26],"orb1":[620,596,26,26],"x1":[648,596,26,26],"plus1":[676,596,26,26],"dash1":[704,596,26,26],"orb2":[732,596,26,26],"x2":[760,596,26,26],"plus2":[788,596,26,26],"dash2":[816,596,26,26],"orb3":[844,596,26,26],"x3":[872,596,26,26],"plus3":[900,596,26,26],"dash3":[928,596,26,26],"orb4":[956,596,26,26],"x4":[984,596,26,26],"plus4":[0,626,26,26],"dash4":[28,626,26,26],"orb5":[56,626,26,26],"x5":[84,626,26,26],"plus5":[112,626,26,26],"dash5":[140,626,26,26],"leek":[168,626,74,24],"carrot":[244,626,48,24],"star":[294,626,24,24],"option":[320,626,24,24],"block0":[346,626,24,24],"block1":[372,626,24,24],"block2":[398,626,24,24],"block3":[424,626,24,24],"block4":[450,626,24,24],"block5":[476,626,24,24],"big1":[502,626,24,24],"tri0":[528,626,22,22],"tri1":[552,626,22,22],"tri2":[576,626,22,22],"tri3":[600,626,22,22],"tri4":[624,626,22,22],"tri5":[648,626,22,22],"petal0":[672,626,24,20],"petal1":[698,626,24,20],"petal2":[724,626,24,20],"petal3":[750,626,24,20],"petal4":[776,626,24,20],"petal5":[802,626,24,20],"shot1":[828,626,16,20],"dot0":[846,626,19,19],"dot1":[867,626,19,19],"dot2":[888,626,19,19],"dot3":[909,626,19,19],"dot4":[930,626,19,19],"dot5":[951,626,19,19],"stick0":[972,626,30,16],"needle0":[0,654,32,16],"stick1":[34,654,30,16],"needle1":[66,654,32,16],"stick2":[100,654,30,16],"needle2":[132,654,32,16],"stick3":[166,654,30,16],"needle3":[198,654,32,16],"stick4":[232,654,30,16],"needle4":[264,654,32,16],"stick5":[298,654,30,16],"needle5":[330,654,32,16]};
+const FONT={"10":{"A":[0,0,14,8.0],"B":[14,0,14,7.6],"C":[28,0,14,7.6],"D":[42,0,14,7.8],"E":[56,0,13,7.0],"F":[69,0,13,6.8],"G":[82,0,14,8.0],"H":[96,0,14,7.8],"I":[110,0,10,4.0],"J":[120,0,13,6.6],"K":[133,0,14,7.6],"L":[147,0,13,6.6],"M":[160,0,15,9.2],"N":[175,0,14,8.0],"O":[189,0,14,8.2],"P":[203,0,13,7.4],"Q":[216,0,14,8.4],"R":[230,0,14,7.6],"S":[244,0,13,7.2],"T":[257,0,14,7.6],"U":[271,0,14,7.8],"V":[285,0,14,7.6],"W":[299,0,16,9.6],"X":[315,0,14,7.6],"Y":[329,0,14,7.6],"Z":[343,0,14,7.6],"a":[357,0,13,6.6],"b":[370,0,13,6.6],"c":[383,0,12,6.2],"d":[395,0,13,6.6],"e":[408,0,12,6.4],"f":[420,0,11,5.4],"g":[431,0,13,6.6],"h":[444,0,13,6.6],"i":[457,0,10,3.6],"j":[467,0,10,4.4],"k":[477,0,12,6.4],"l":[489,0,10,3.8],"m":[499,0,15,9.0],"n":[514,0,13,6.6],"o":[527,0,13,6.6],"p":[540,0,13,6.6],"q":[553,0,13,6.6],"r":[566,0,12,5.6],"s":[578,0,12,6.0],"t":[590,0,11,5.4],"u":[601,0,13,6.6],"v":[614,0,12,6.2],"w":[626,0,14,8.2],"x":[640,0,12,6.4],"y":[652,0,12,6.4],"z":[664,0,12,6.2],"0":[676,0,13,7.4],"1":[689,0,11,5.4],"2":[700,0,13,7.2],"3":[713,0,13,7.0],"4":[726,0,13,7.4],"5":[739,0,13,7.2],"6":[752,0,13,7.2],"7":[765,0,13,7.0],"8":[778,0,13,7.2],"9":[791,0,13,7.2],".":[804,0,10,3.6],",":[814,0,10,3.8],"!":[824,0,10,3.8],"?":[834,0,13,6.6],"'":[847,0,9,3.4],"\"":[856,0,11,4.8],"-":[867,0,12,6.0],"+":[879,0,13,7.0],"=":[892,0,13,6.8],"*":[905,0,13,6.8],"/":[918,0,13,6.6],":":[931,0,10,3.6],"(":[941,0,11,4.6],")":[952,0,11,4.6],"<":[963,0,12,6.2],">":[975,0,12,6.2],"%":[987,0,15,8.6],"~":[1002,0,14,7.6]," ":[0,22,11,5.0]},"13":{"A":[0,44,16,10.4],"B":[16,44,15,9.9],"C":[31,44,15,9.9],"D":[46,44,16,10.1],"E":[62,44,15,9.1],"F":[77,44,14,8.8],"G":[91,44,16,10.4],"H":[107,44,16,10.1],"I":[123,44,11,5.2],"J":[134,44,14,8.6],"K":[148,44,15,9.9],"L":[163,44,14,8.6],"M":[177,44,17,12.0],"N":[194,44,16,10.4],"O":[210,44,16,10.7],"P":[226,44,15,9.6],"Q":[241,44,16,10.9],"R":[257,44,15,9.9],"S":[272,44,15,9.4],"T":[287,44,15,9.9],"U":[302,44,16,10.1],"V":[318,44,15,9.9],"W":[333,44,18,12.5],"X":[351,44,15,9.9],"Y":[366,44,15,9.9],"Z":[381,44,15,9.9],"a":[396,44,14,8.6],"b":[410,44,14,8.6],"c":[424,44,13,8.1],"d":[437,44,14,8.6],"e":[451,44,14,8.3],"f":[465,44,12,7.0],"g":[477,44,14,8.6],"h":[491,44,14,8.6],"i":[505,44,10,4.7],"j":[515,44,11,5.7],"k":[526,44,14,8.3],"l":[540,44,10,4.9],"m":[550,44,17,11.7],"n":[567,44,14,8.6],"o":[581,44,14,8.6],"p":[595,44,14,8.6],"q":[609,44,14,8.6],"r":[623,44,13,7.3],"s":[636,44,13,7.8],"t":[649,44,12,7.0],"u":[661,44,14,8.6],"v":[675,44,13,8.1],"w":[688,44,16,10.7],"x":[704,44,14,8.3],"y":[718,44,14,8.3],"z":[732,44,13,8.1],"0":[745,44,15,9.6],"1":[760,44,12,7.0],"2":[772,44,15,9.4],"3":[787,44,15,9.1],"4":[802,44,15,9.6],"5":[817,44,15,9.4],"6":[832,44,15,9.4],"7":[847,44,15,9.1],"8":[862,44,15,9.4],"9":[877,44,15,9.4],".":[892,44,10,4.7],",":[902,44,10,4.9],"!":[912,44,10,4.9],"?":[922,44,14,8.6],"'":[936,44,10,4.4],"\"":[946,44,12,6.2],"-":[958,44,13,7.8],"+":[971,44,15,9.1],"=":[986,44,14,8.8],"*":[1000,44,14,8.8],"/":[0,70,14,8.6],":":[14,70,10,4.7],"(":[24,70,11,6.0],")":[35,70,11,6.0],"<":[46,70,13,8.1],">":[59,70,13,8.1],"%":[72,70,17,11.2],"~":[89,70,15,9.9]," ":[104,70,12,6.5]},"18":{"A":[0,96,19,14.4],"B":[19,96,18,13.7],"C":[37,96,18,13.7],"D":[55,96,19,14.0],"E":[74,96,17,12.6],"F":[91,96,17,12.2],"G":[108,96,19,14.4],"H":[127,96,19,14.0],"I":[146,96,12,7.2],"J":[158,96,17,11.9],"K":[175,96,18,13.7],"L":[193,96,17,11.9],"M":[210,96,21,16.6],"N":[231,96,19,14.4],"O":[250,96,19,14.8],"P":[269,96,18,13.3],"Q":[287,96,20,15.1],"R":[307,96,18,13.7],"S":[325,96,18,13.0],"T":[343,96,18,13.7],"U":[361,96,19,14.0],"V":[380,96,18,13.7],"W":[398,96,22,17.3],"X":[420,96,18,13.7],"Y":[438,96,18,13.7],"Z":[456,96,18,13.7],"a":[474,96,17,11.9],"b":[491,96,17,11.9],"c":[508,96,16,11.2],"d":[524,96,17,11.9],"e":[541,96,16,11.5],"f":[557,96,14,9.7],"g":[571,96,17,11.9],"h":[588,96,17,11.9],"i":[605,96,11,6.5],"j":[616,96,13,7.9],"k":[629,96,16,11.5],"l":[645,96,11,6.8],"m":[656,96,21,16.2],"n":[677,96,17,11.9],"o":[694,96,17,11.9],"p":[711,96,17,11.9],"q":[728,96,17,11.9],"r":[745,96,15,10.1],"s":[760,96,15,10.8],"t":[775,96,14,9.7],"u":[789,96,17,11.9],"v":[806,96,16,11.2],"w":[822,96,19,14.8],"x":[841,96,16,11.5],"y":[857,96,16,11.5],"z":[873,96,16,11.2],"0":[889,96,18,13.3],"1":[907,96,14,9.7],"2":[921,96,18,13.0],"3":[939,96,17,12.6],"4":[956,96,18,13.3],"5":[974,96,18,13.0],"6":[992,96,18,13.0],"7":[0,130,17,12.6],"8":[17,130,18,13.0],"9":[35,130,18,13.0],".":[53,130,11,6.5],",":[64,130,11,6.8],"!":[75,130,11,6.8],"?":[86,130,17,11.9],"'":[103,130,11,6.1],"\"":[114,130,13,8.6],"-":[127,130,15,10.8],"+":[142,130,17,12.6],"=":[159,130,17,12.2],"*":[176,130,17,12.2],"/":[193,130,17,11.9],":":[210,130,11,6.5],"(":[221,130,13,8.3],")":[234,130,13,8.3],"<":[247,130,16,11.2],">":[263,130,16,11.2],"%":[279,130,20,15.5],"~":[299,130,18,13.7]," ":[317,130,14,9.0]},"30":{"A":[0,164,27,24.0],"B":[27,164,26,22.8],"C":[53,164,26,22.8],"D":[79,164,26,23.4],"E":[105,164,24,21.0],"F":[129,164,23,20.4],"G":[152,164,27,24.0],"H":[179,164,26,23.4],"I":[205,164,15,12.0],"J":[220,164,23,19.8],"K":[243,164,26,22.8],"L":[269,164,23,19.8],"M":[292,164,30,27.6],"N":[322,164,27,24.0],"O":[349,164,27,24.6],"P":[376,164,25,22.2],"Q":[401,164,28,25.2],"R":[429,164,26,22.8],"S":[455,164,24,21.6],"T":[479,164,26,22.8],"U":[505,164,26,23.4],"V":[531,164,26,22.8],"W":[557,164,32,28.8],"X":[589,164,26,22.8],"Y":[615,164,26,22.8],"Z":[641,164,26,22.8],"a":[667,164,23,19.8],"b":[690,164,23,19.8],"c":[713,164,21,18.6],"d":[734,164,23,19.8],"e":[757,164,22,19.2],"f":[779,164,19,16.2],"g":[798,164,23,19.8],"h":[821,164,23,19.8],"i":[844,164,14,10.8],"j":[858,164,16,13.2],"k":[874,164,22,19.2],"l":[896,164,14,11.4],"m":[910,164,30,27.0],"n":[940,164,23,19.8],"o":[963,164,23,19.8],"p":[986,164,23,19.8],"q":[0,215,23,19.8],"r":[23,215,20,16.8],"s":[43,215,21,18.0],"t":[64,215,19,16.2],"u":[83,215,23,19.8],"v":[106,215,21,18.6],"w":[127,215,27,24.6],"x":[154,215,22,19.2],"y":[176,215,22,19.2],"z":[198,215,21,18.6],"0":[219,215,25,22.2],"1":[244,215,19,16.2],"2":[263,215,24,21.6],"3":[287,215,24,21.0],"4":[311,215,25,22.2],"5":[336,215,24,21.6],"6":[360,215,24,21.6],"7":[384,215,24,21.0],"8":[408,215,24,21.6],"9":[432,215,24,21.6],".":[456,215,14,10.8],",":[470,215,14,11.4],"!":[484,215,14,11.4],"?":[498,215,23,19.8],"'":[521,215,13,10.2],"\"":[534,215,17,14.4],"-":[551,215,21,18.0],"+":[572,215,24,21.0],"=":[596,215,23,20.4],"*":[619,215,23,20.4],"/":[642,215,23,19.8],":":[665,215,14,10.8],"(":[679,215,17,13.8],")":[696,215,17,13.8],"<":[713,215,21,18.6],">":[734,215,21,18.6],"%":[755,215,29,25.8],"~":[784,215,26,22.8]," ":[810,215,18,15.0]}};/*ART-END*/
+
+// --- DETERMINISM & CORE ---
+const SEED = 42;
+class PRNG {
+  constructor(seed) { this.state = seed; }
+  next() {
+    this.state = (this.state + 0x6D2B79F5) | 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  range(min, max) { return min + this.next() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+const rng = new PRNG(SEED);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TICK_RATE = 60;
+const TICK_MS = 1000 / TICK_RATE;
+let lastTime = 0, accumulator = 0, currentTick = 0, isPaused = false;
+
+// --- INPUT ---
+const keys = {};
+window.addEventListener('keydown', e => { 
+  keys[e.key.toLowerCase()] = true; 
+  if(e.key.toLowerCase() === 'p') isPaused = !isPaused; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = true;
+});
+window.addEventListener('keyup', e => { 
+  keys[e.key.toLowerCase()] = false; 
+  if(e.key.toLowerCase() === 'z' || e.key === ' ') keys['shoot'] = false;
+});
+// fresh key presses (menus, dialogue, red pen); read and cleared once per tick
+let taps = {};
+window.addEventListener('keydown', e => {
+  if (!e.repeat) { const k = e.key.toLowerCase(); taps[k === ' ' ? 'z' : k] = true; }
+  if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault();
+});
+// losing focus pauses the game, so the fixed-step loop has nothing to catch up on
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; if (scene === 'play') isPaused = true; });
+
+// --- GAME STATE ---
+let entities = [];
+let bullets = [];
+let player = { x: 240, y: 550, r: 3, hitbox: 2.5, speed: 4.5, focusSpeed: 2.0, lives: 3, invuln: 0, shootCooldown: 0 };
+let boss = { x: 240, y: 120, r: 24, hp: 0, maxHp: 0, phase: 0, timer: 0, active: false };
+let stageTime = 0; // in ticks
+let currentAttackName = "Stage Start";
+let dialogueState = { active: false, lineIndex: 0, timer: 0, lines: [] };
+
+// --- AUDIO CONTEXT (Procedural Music) ---
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+window.addEventListener('keydown', initAudio, { once: true });
+
+// --- COLLISION ---
+function circleCollide(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return (dx*dx + dy*dy) < ((a.r || a.hitbox) + (b.r || b.hitbox)) ** 2;
+}
+
+// ============================================================================
+//  HELPERS
+// ============================================================================
+const TAU = Math.PI * 2, DOWN = Math.PI / 2;
+const { sin, cos, abs, min, max, hypot, atan2, floor, PI } = Math;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const aim = (x, y) => atan2(player.y - y, player.x - x);
+const BEAT = 24, BAR = 96;          // stage music: 150 BPM
+const BBEAT = 20, BBAR = 80;        // boss music: 180 BPM
+const fxRng = new PRNG(7);          // cosmetic particles only; still seeded, never touches `rng`
+
+let scene = 'title';                // title | play | over | clear
+let menuTick = 0, menuSection = 0;
+let section = 0;                    // 0-9 waves, 10-15 boss attacks
+let W = {};                         // scratch space of the running wave or attack
+let shots = [], items = [], fx = [];
+let score = 0, chain = 0, chainT = 0, stars = 0, grazes = 0, gauge = 0, penT = 0, continues = 0, deaths = 0;
+let nextExtend = 40, shake = 0, wipe = null, banner = null, cutin = null, runTicks = 0;
+let bestProgress = 0;
+
+// ============================================================================
+//  BULLETS
+// ============================================================================
+// hit radius per sprite family, always smaller than what is drawn
+const HIT = { dot: 3.2, orb: 5.4, n: 5.6, stick: 3, needle: 2.8, petal: 3.4, tri: 3.4, block: 6.6, note: 4, slice: 4.2, x: 4.4, plus: 4.4, dash: 3.2,
+  big8: 10.5, big4: 8.5, big2: 6.4, big1: 5, big0: 10.5, tangerine: 9, leek: 4, carrot: 4 };
+const FACING = { stick: 1, needle: 1, petal: 1, tri: 1, slice: 1, dash: 1, carrot: 1, leek: 1 };   // drawn along their heading
+const LONG = { leek: 20, carrot: 12, stick: 6, needle: 7, dash: 5 };                                   // half-length of capsule hitboxes
+const famOf = {};
+const family = s => famOf[s] || (famOf[s] = s.startsWith('big') ? s : s.replace(/\d+$/, ''));
+
+// Bullets that are written onto the board (not thrown by someone) get `delay`: a faint outline that cannot hurt yet.
+function shoot(x, y, a, s, spr, o) {
+  const f = family(spr);
+  const b = { x, y, a, s, vx: cos(a) * s, vy: sin(a) * s, spr, f, r: HIT[f], half: LONG[f] || 0, rot: a, t: 0, delay: 0, fade: 0, grazed: false, fn: null, keep: false };
+  if (o) Object.assign(b, o);
+  bullets.push(b);
+  return b;
+}
+function steer(b, a, s) { b.a = a; b.s = s; b.vx = cos(a) * s; b.vy = sin(a) * s; if (!b.spin) b.rot = a; }
+function fan(x, y, a, n, gap, s, spr, o) { for (let i = 0; i < n; i++) shoot(x, y, a + (i - (n - 1) / 2) * gap, s, spr, o && { ...o }); }
+function ring(x, y, n, a0, s, spr, o) { for (let i = 0; i < n; i++) shoot(x, y, a0 + i * TAU / n, s, spr, o && { ...o }); }
+
+function hitsPlayer(b) {
+  if (!b.half) return circleCollide(player, b);
+  const cx = cos(b.rot), cy = sin(b.rot);
+  const k = clamp((player.x - b.x) * cx + (player.y - b.y) * cy, -b.half, b.half);
+  return hypot(player.x - b.x - cx * k, player.y - b.y - cy * k) < player.r + b.r;
+}
+function dust(x, y, n = 1, col) { for (let i = 0; i < n; i++) fx.push({ k: 'puff', x: x + fxRng.range(-3, 3), y: y + fxRng.range(-3, 3), vx: fxRng.range(-.6, .6), vy: fxRng.range(-.9, .3), t: 0, life: 20 + fxRng.int(0, 8), s: fxRng.range(.45, .8), col }); }
+function eraseBullet(b, reward) { if (b.gone) return; b.gone = true; dust(b.x, b.y); if (reward) { score += 10; if (reward === 2) items.push({ x: b.x, y: b.y, vx: 0, vy: -1, t: 0, pull: true }); } }
+
+function updateBullets() {
+  for (const b of bullets) {
+    if (b.fade) { b.fade++; b.x += b.vx; b.y += b.vy; if (b.fade > 14) b.gone = true; continue; }
+    if (b.delay > 0) { b.delay--; if (b.dfn) b.dfn(b); continue; }
+    b.t++;
+    if (b.fn) b.fn(b);
+    b.x += b.vx; b.y += b.vy;
+    if (b.spin) b.rot += b.spin;
+    if (!b.keep && (b.x < -40 || b.x > 520 || b.y < -60 || b.y > 680)) { b.gone = true; continue; }
+    if (b.life && b.t > b.life) { b.fade = 1; continue; }
+    const dx = b.x - player.x, dy = b.y - player.y, reach = b.r + b.half + 20;
+    if (dx * dx + dy * dy < reach * reach) {
+      if (hitsPlayer(b)) { if (hurtPlayer()) b.gone = true; }
+      else if (!b.grazed && player.invuln <= 0) { b.grazed = true; graze(b); }
+    }
+  }
+  bullets = bullets.filter(b => !b.gone);
+}
+function graze(b) {
+  grazes++; score += 20 * mult() | 0; addGauge(1.1); bumpChain(.25); sfx('graze');
+  const a = atan2(b.y - player.y, b.x - player.x);
+  fx.push({ k: 'spark', x: player.x + cos(a) * 8, y: player.y + sin(a) * 8, vx: cos(a) * 2, vy: sin(a) * 2, t: 0, life: 10 });
+}
+
+// ============================================================================
+//  SCORE, CHAIN, RED PEN
+// ============================================================================
+const mult = () => 1 + min(40, floor(chain)) * .1;
+function bumpChain(n) { chain += n; chainT = 120; }
+function addGauge(n) { if (penT > 0) return; const was = gauge; gauge = min(100, gauge + n); if (gauge >= 100 && was < 100) sfx('ready'); }
+function usePen() {
+  if (gauge < 100 || penT > 0) return;
+  gauge = 0; penT = 300; shake = 6; sfx('pen'); setPenMusic(true);
+  player.invuln = max(player.invuln, 40);
+  fx.push({ k: 'flower', x: player.x, y: player.y - 10, vx: 0, vy: 0, t: 0, life: 50 });
+  for (const b of bullets) if (hypot(b.x - player.x, b.y - player.y) < 110 && !b.solid) eraseBullet(b, 1);
+}
+
+// ============================================================================
+//  PLAYER
+// ============================================================================
+function updatePlayer() {
+  const p = player, foc = keys['shift'];
+  let dx = (keys['arrowright'] || keys['d'] ? 1 : 0) - (keys['arrowleft'] || keys['a'] ? 1 : 0);
+  let dy = (keys['arrowdown'] || keys['s'] ? 1 : 0) - (keys['arrowup'] || keys['w'] ? 1 : 0);
+  const sp = (foc ? p.focusSpeed : p.speed) * (dx && dy ? Math.SQRT1_2 : 1);
+  p.x = clamp(p.x + dx * sp, 12, 468); p.y = clamp(p.y + dy * sp, 40, 622);
+  p.lean = lerp(p.lean || 0, dx, .25);
+  p.opt = lerp(p.opt === undefined ? 1 : p.opt, foc ? 0 : 1, .2);
+  if (p.invuln > 0) p.invuln--;
+  if (p.ouch > 0) p.ouch--;
+  if (taps['x']) usePen();
+  if (penT > 0 && --penT === 0) { sfx('penend'); setPenMusic(false); }
+  if (penT === 90 || penT === 60 || penT === 30) sfx('tick');
+  if (penT > 0 && penT % (boss.active ? 5 : 6) === 0) sfx('arp', { n: penT / (boss.active ? 5 : 6) });   // sixteenth notes over the band
+  if (p.shootCooldown > 0) p.shootCooldown--;
+  if (keys['shoot'] && p.shootCooldown <= 0) {
+    p.shootCooldown = 5; sfx('shot');
+    const ox = lerp(13, 27, p.opt), oa = .10 * p.opt;
+    if (penT > 0) {
+      for (const s of [-1, 0, 1]) shots.push({ x: p.x + s * 15, y: p.y - 18, vx: s * .5, vy: -13, d: 5, r: 14, pen: true, t: 0, hit: new Set() });
+    } else {
+      for (const s of [-1, 1]) {
+        shots.push({ x: p.x + s * 6, y: p.y - 18, vx: 0, vy: -14, d: 3, r: 5, k: 0, t: 0 });
+        shots.push({ x: p.x + s * ox, y: p.y + lerp(-6, 6, p.opt), vx: s * sin(oa) * 13, vy: -13, d: 2, r: 5, k: 1, t: 0 });
+      }
+    }
+  }
+}
+function hurtPlayer() {
+  const p = player;
+  if (p.invuln > 0 || scene !== 'play' || wipe) return false;
+  p.lives--; deaths++; p.invuln = 190; p.ouch = 45; chain = 0; shake = 14; sfx('miss');
+  penT = 0; setPenMusic(false); gauge = min(100, gauge + 30);
+  dust(p.x, p.y, 14); fx.push({ k: 'burst', x: p.x, y: p.y, vx: 0, vy: 0, t: 0, life: 26 });
+  for (const b of bullets) if (hypot(b.x - p.x, b.y - p.y) < 95 && !b.solid) eraseBullet(b);
+  if (p.lives <= 0) endRun('over');
+  return true;
+}
+
+function updateShots() {
+  for (const s of shots) {
+    s.t++; s.x += s.vx; s.y += s.vy;
+    if (s.y < -20) { s.gone = true; continue; }
+    if (s.pen) for (const b of bullets) if (!b.solid && !b.gone && abs(b.x - s.x) < s.r + 5 && abs(b.y - s.y) < s.r + 9) eraseBullet(b, 1);
+    for (const e of entities) {
+      if (e.hz || e.gone || e.y < -20) continue;
+      const w = e.hw || e.r, h = e.hh || e.r;
+      if (abs(s.x - e.x) < w + s.r && abs(s.y - e.y) < h + 9) {
+        if (s.pen) { if (s.hit.has(e)) continue; s.hit.add(e); } else s.gone = true;
+        damage(e, s.d); if (!s.pen) break;
+      }
+    }
+    if (!s.gone && boss.active && !wipe && boss.ready && abs(s.x - boss.x) < boss.r + 8 + s.r && abs(s.y - boss.y) < boss.r + 14) {
+      if (s.pen) { if (s.hit.has(boss)) continue; s.hit.add(boss); } else s.gone = true;
+      boss.hp -= s.d; boss.flash = 3; score += s.d; chainT = max(chainT, 60); if (currentTick % 4 === 0) sfx('hit');
+    }
+    if (s.gone && !s.pen) fx.push({ k: 'spark', x: s.x, y: s.y - 6, vx: s.vx + fxRng.range(-1, 1), vy: 1, t: 0, life: 8 });
+  }
+  shots = shots.filter(s => !s.gone);
+}
+
+// ============================================================================
+//  ENEMIES
+// ============================================================================
+// kind = sprite name; fn(e) runs every tick; hw/hh = half size of the part that can be shot
+function enemy(kind, x, y, hp, r, fn, o) {
+  const e = { kind, x, y, hp, max: hp, r, fn, t: 0, rot: 0, flash: 0, vx: 0, vy: 0, stars: 3 };
+  if (o) Object.assign(e, o);
+  entities.push(e);
+  return e;
+}
+const glide = (e, x, y, k = .07) => { e.x += (x - e.x) * k; e.y += (y - e.y) * k; };
+function damage(e, d) {
+  e.hp -= d; e.flash = 3; score += d;
+  if (currentTick % 4 === 0) sfx('hit');
+  if (e.hp <= 0 && !e.gone) {
+    e.gone = true; bumpChain(1); score += e.max * mult() | 0; addGauge(2 + e.max / 160); sfx('kill', { chain });
+    dust(e.x, e.y, 8 + min(14, e.r / 2)); fx.push({ k: 'burst', x: e.x, y: e.y, vx: 0, vy: 0, t: 0, life: 22 });
+    for (let i = 0; i < e.stars; i++) items.push({ x: e.x + fxRng.range(-14, 14), y: e.y + fxRng.range(-10, 10), vx: fxRng.range(-1.2, 1.2), vy: fxRng.range(-2.6, -1.2), t: 0 });
+    if (e.die) e.die(e);
+  }
+}
+function updateEntities() {
+  for (const e of entities.slice()) {
+    e.t++; if (e.flash) e.flash--;
+    if (e.leave && !e.hz) {   // dismissed: float off the top, never pop out of existence
+      e.vy -= .16; e.y += e.vy; e.x += e.vx * .5;
+      if (e.y < -90) e.gone = true;
+    } else e.fn(e);
+    if (e.gone) continue;
+    if (e.hz ? e.hits && e.hits(player) : e.body !== 0 && hypot(player.x - e.x, player.y - e.y) < (e.body || e.r * .6) + player.r) hurtPlayer();
+  }
+  entities = entities.filter(e => !e.gone);
+}
+function dismissAll() { for (const e of entities) if (!e.hz && !e.self) e.leave = true; }
+
+function updateItems() {
+  const p = player, top = p.y < 170;
+  for (const i of items) {
+    i.t++;
+    const dx = p.x - i.x, dy = p.y - i.y, d = hypot(dx, dy);
+    if (top || i.pull && i.t > 14 || d < (keys['shift'] ? 80 : 46)) { const s = i.pull || top ? 9 : 6; i.vx = dx / d * s; i.vy = dy / d * s; }
+    else { i.vx *= .95; i.vy = min(2.2, i.vy + .07); }
+    i.x = clamp(i.x + i.vx, 8, 472); i.y += i.vy;
+    if (d < 20) {
+      i.gone = true; if (!i.pull) stars++; bumpChain(.2); score += (i.pull ? 30 : 100 + max(0, floor((560 - p.y) / 2))) * mult() | 0; addGauge(.8); sfx('star');
+      if (stars >= nextExtend) { nextExtend += 80; if (p.lives < 6) { p.lives++; say('Extra life!'); sfx('extend'); } }
+    }
+    if (i.y > 660) i.gone = true;
+  }
+  items = items.filter(i => !i.gone);
+}
+function say(text) { banner = { text, t: 0 }; }
+
+function updateFx() {
+  for (const f of fx) { f.t++; f.x += f.vx || 0; f.y += f.vy || 0; if (f.fn) f.fn(f); if (f.t >= f.life) f.gone = true; }
+  fx = fx.filter(f => !f.gone);
+  if (shake > 0) shake--;
+  if (banner && ++banner.t > 110) banner = null;
+  if (cutin && ++cutin.t === 0) sfx('spell'); if (cutin && cutin.t > 110) cutin = null;
+  if (chainT > 0) { if (--chainT === 0) chain = 0; }
+}
+
+// --- telegraphs: chalk guide lines that are drawn before anything dangerous happens ---
+// pts is an array of [x, y]; the line draws itself over `grow` ticks
+function guide(pts, life, o) { fx.push({ k: 'guide', under: true, x: 0, y: 0, t: 0, life, pts, grow: 16, col: '#ffe9a8', w: 2, ...o }); }
+
+// --- eraser wipe: ends an attack by visibly rubbing the board clean ---
+function startWipe(reward) { wipe = { t: 0, reward }; sfx('erase'); for (const e of entities) if (e.hz) e.gone = true; }
+function eraserAt(t) { // three sweeps, left-right-left, down the board
+  const row = min(2, floor(t / 16)), k = smooth((t % 16) / 15), x = row % 2 ? lerp(540, -60, k) : lerp(-60, 540, k);
+  return { row, x, y: 107 + row * 213, dir: row % 2 ? -1 : 1 };
+}
+function updateWipe() {
+  const e = eraserAt(wipe.t);
+  for (const b of bullets) {
+    const row = clamp(floor(b.y / 213.4), 0, 2);
+    if (row < e.row || row === e.row && (b.x - e.x) * e.dir < 0) eraseBullet(b, wipe.reward);
+  }
+  bullets = bullets.filter(b => !b.gone);
+  if (++wipe.t >= 48) { for (const b of bullets) eraseBullet(b, wipe.reward); bullets = []; wipe = null; }
+}
+
+// ============================================================================
+//  STAGE: ten periods of the school day. w = ticks since the wave began.
+//  Everything lands on the beat (24 ticks) or bar (96 ticks) of the stage music.
+// ============================================================================
+
+// 1 HOMEROOM - planes fly in on a curve and leave a chalk vapour trail; on the next bar the trail lets go of the board.
+//   Shoot planes early to cut their trails short, then slip between the falling sheets.
+function paperPlane(side, delay, lane, release) {
+  enemy('plane', -200, 0, 30, 13, e => {
+    const u = (e.t - delay) / 88; if (u < 0) return;
+    const px = e.x, py = e.y;
+    e.x = side > 0 ? -44 + u * 568 : 524 - u * 568; e.y = 64 + lane * 20 + (150 + lane * 14) * sin(PI * clamp(u, 0, 1));
+    if (u > .01) e.rot = atan2(e.y - py, e.x - px);
+    const k = e.t - delay;
+    if (k % 6 === 0 && u > .06 && u < .95) {
+      const up = lane * .42;
+      shoot(e.x, e.y, DOWN, 0, 'dot' + [3, 5, 1][lane], { wait: release - W.t, fn: b => { if (b.t > b.wait) { b.vy = min(2 + up, b.vy + .045); b.vx = side * -.16 * (1 + lane * .5); } else b.x += sin(b.t * .3) * .15; } });
+    }
+    if (k === 44) { fan(e.x, e.y, aim(e.x, e.y), W.t > 384 ? 5 : 3, .22, 3.3, 'needle0'); sfx('throw'); }
+    if (u > 1) e.gone = true;
+  }, { self: true, stars: 2 });
+}
+function waveHomeroom(w) {
+  const plan = [[1], [-1], [1], [-1], [1, -1], [1, -1], [1, -1]];
+  const n = floor(w / BAR);
+  if (w % BAR === 0 && plan[n]) for (const s of plan[n]) for (let i = 0; i < 3; i++) paperPlane(s, i * 15, i, (n + 1) * BAR + 12);
+}
+
+// 2 ARITHMETIC - four calculators print columns of digits; two rulers sweep ruled lines across them.
+//   Columns make lanes, the rulers push you through them. Fewer calculators means wider lanes but more carried digits.
+function waveTables(w) {
+  if (w === 0) {
+    W.calc = [];
+    for (let i = 0; i < 4; i++) W.calc.push(enemy('calc', 60 + i * 120, -60 - i * 14, 420, 24, e => {
+      const live = W.calc.filter(c => !c.gone && !c.leave), me = live.indexOf(e), n = live.length, gap = 480 / (n * 2);
+      glide(e, 480 * (me + .5) / n, 70 + 5 * sin(e.t * .05 + i), .06);
+      if (W.t < 60 || W.t > 780) return;
+      const c = W.t % BEAT, col = me * 2;
+      for (const s of [-1, 1]) if (c === ((col + (s > 0 ? 1 : 0)) % 2) * 12) shoot(e.x + s * gap / 2, e.y + 24, DOWN, 2.7, 'n' + rng.int(0, 9), { fn: b => { b.vx = W.t > 432 && section === 1 ? .75 * cos((W.t - 432) * TAU / 192) : b.vx * .9; } });
+      if (W.t % BAR === 60 + me * 6) { fan(e.x, e.y + 20, aim(e.x, e.y + 20), 1 + 2 * (5 - n), .15, 3.2, 'dash0'); sfx('throw'); }
+    }, { hw: 24, hh: 28 }));
+  }
+  for (const [at, s] of [[96, 1], [168, -1]]) if (w === at) enemy('ruler', s > 0 ? 18 : 462, -60, 460, 14, e => {
+    const k = e.t; e.x = lerp(e.x, s > 0 ? 20 : 460, .1);
+    e.y = k < 50 ? lerp(-60, 120, smooth(k / 50)) : 220 - 100 * cos((k - 50) * TAU / (BAR * 3));
+    e.rot = s * -.12 * sin(k * .1);
+    if (k > 50 && k % 11 === 0 && W.t < 790) shoot(e.x + s * 14, e.y, s > 0 ? .46 : PI - .46, 2.3, 'stick' + (s > 0 ? 1 : 2));
+  }, { hw: 12, hh: 44, body: 12 });
+}
+
+// 3 GEOMETRY - set squares fire whole triangles that keep their shape as they grow; pass through the sides, never the corners.
+function polygon(x, y, sides, per, rot, s, spr, o) {
+  for (let i = 0; i < sides; i++) {
+    const a = rot + i * TAU / sides, b = rot + (i + 1) * TAU / sides;
+    for (let j = 0; j < per; j++) { const k = j / per, vx = lerp(cos(a), cos(b), k), vy = lerp(sin(a), sin(b), k); shoot(x, y, atan2(vy, vx), hypot(vx, vy) * s, spr, o && { ...o }); }
+  }
+}
+function waveSetSquares(w) {
+  const put = (x, y, ph, spr, delay) => enemy('setsq', x, -60, 640, 24, e => {
+    glide(e, x + 26 * sin(e.t * .02 + ph), y, .06);
+    const k = W.t - delay; e.rot = ph * PI + smooth((k % 48) / 20) * PI * (floor(k / 48) % 2 ? 1 : -1) * .333;
+    if (k < 20 || W.t > 690) return;
+    if (k % 48 === 24) {
+      const n = floor(k / 48);
+      polygon(e.x, e.y, 3, 17, DOWN + (n % 2 ? PI : 0) + ph * .35 + n * .13, 3.1, spr); sfx('chord', { n });
+    }
+  }, { hw: 26, hh: 24 });
+  if (w === 0) { W.a = put(118, 130, 0, 'tri3', 0); W.b = put(362, 130, 1, 'tri2', 24); }
+  if (w === 192) enemy('hinge', 240, -40, 520, 16, e => {   // a loose compass point keeps you honest
+    glide(e, 240 + 90 * sin(e.t * .017), 66, .05);
+    if (W.t > 690) return;
+    const k = W.t % BAR; if (k === 0) { e.aim = aim(e.x, e.y); guide([[e.x, e.y], [e.x + cos(e.aim) * 700, e.y + sin(e.aim) * 700]], 26, { col: '#ff9d9d' }); }
+    if (k >= 26 && k < 62 && k % 5 === 1) { for (const d of [-.13, 0, .13]) shoot(e.x, e.y, e.aim + d, 4.4, 'needle0'); if (k % 10 === 1) sfx('throw'); }
+  });
+}
+
+// 4 PENMANSHIP - pencils rule lines straight down the page. Lines are walls; then they break into strokes that drift sideways.
+//   A pencil shot before it dives never draws its line: choose which lane you want open.
+function wavePencils(w) {
+  const rows = [[120, 280, 440], [360, 200, 40], [40, 440, 240], [320, 160, 400], [80, 240, 400], [440, 280, 120], [200, 360, 40], [120, 360, 240]];
+  const n = floor(w / BAR), i = [0, 24, 48].indexOf(w % BAR);
+  if (i >= 0 && rows[n]) for (const x of n > 3 && i < 2 ? [rows[n][i], (rows[n][i] + 240) % 480] : [rows[n][i]]) enemy('pencil', x, -50, 60, 11, e => {
+    if (e.t < 26) e.y = lerp(-50, 58, smooth(e.t / 26));
+    else if (e.t < 58) { if (e.t === 26) guide([[x, 90], [x, 640]], 34); e.y = 58 - 8 * sin((e.t - 26) / 32 * PI); e.x = x + sin(e.t * 1.4) * 1.2; }
+    else {
+      if (e.t === 58) sfx('scratch');
+      e.x = x; e.y += 13;
+      if (e.t % 2 === 0) { const j = (e.t - 58) / 2, hold = 58 + 50 + 20 - e.t; shoot(x, e.y + 24, DOWN, 0, 'stick5', { rot: DOWN, wait: hold, fn: b => { if (b.t === b.wait) { const d = j % 2 ? 1 : -1; b.dx = d * (1 + (j % 3) * .22); } if (b.dx) { b.vx = lerp(b.vx, b.dx, .05); b.vy = min(1.1, b.vy + .02); b.rot = atan2(b.vy, b.vx); } } }); }
+      if (e.y > 720) e.gone = true;
+    }
+  }, { hw: 10, hh: 38, stars: 2, self: true });
+  if (w === 48) for (const s of [-1, 1]) enemy('sharpener', 240 + s * 120, -50, 620, 22, e => {
+    glide(e, 240 + s * (150 + 40 * sin(e.t * .018)), 128, .05); e.rot = .1 * sin(e.t * .2);
+    const k = (W.t + (s > 0 ? 48 : 0)) % BAR; if (W.t > 780) return;
+    if (k >= 60 && k < 88 && k % 4 === 0) { const j = (k - 60) / 4; shoot(e.x, e.y + 16, DOWN + s * (.95 - j * .27), 2.5, 'petal0', { fn: b => steer(b, b.a + s * .006, b.s) }); if (j % 3 === 0) sfx('throw'); }
+  });
+}
+
+// 5 DRAFTING - two compasses draw hoops, then let them roll down the page towards you. Stay out, or enter through the gap.
+function waveCompasses(w) {
+  if (w === 0) for (const s of [-1, 1]) enemy('compass', 240 + s * 110, -90, 1500, 20, e => {
+    const cyc = W.t - (s > 0 ? BAR : 0), n = floor(cyc / (BAR * 2)), k = ((cyc % (BAR * 2)) + BAR * 2) % (BAR * 2), late = W.t > 480;
+    e.R = late ? 84 : 72; e.pen = e.pen || 0;
+    glide(e, 240 + s * (118 + (n % 2 ? 34 : -14)), 80, .06);
+    if (cyc < 0 || W.t > 770) return;
+    if (k > 24 && !e.hoop || k === 24 && W.t > 640) return;   // the last hoops roll off before the bell
+    if (k < 24) e.pen = lerp(e.pen, 0, .2);
+    if (k === 24) { e.hoop = drawHoop(e.x, e.y + 62, e.R, n % 2 ? .4 : 2.2, s, late); sfx('scratch'); }
+    if (k >= 24 && k <= 84) { e.pen = (k - 24) / 60 * TAU; e.hoop.write(k - 24); }   // the pen leg really draws it
+    if (k === 48 || k === 120 || late && k === 168) { fan(e.x, e.y, aim(e.x, e.y), 5, .2, 3, 'needle0'); sfx('throw'); }
+  }, { hw: 26, hh: 30, body: 14, stars: 10 });
+}
+function drawHoop(x, y, R, gapAt, s, late) {
+  const hub = { hz: true, kind: 'hub', x, y, t: 0, m: 0, live: false, vy: late ? 2.8 : 2.4, vx: 0, om: -s * .022,
+    write(j) {
+      const a = j / 60 * TAU, inGap = ((a - gapAt) % TAU + TAU) % TAU < 1.25;   // the gap is the way in and out
+      if (!inGap && j % 2 === 0) shoot(x + cos(a) * R, y + sin(a) * R, a, 0, 'orb' + (s > 0 ? 4 : 3), { hub, ha: a, hr: R, om: 1, keep: true, fn: hoopBullet });
+      if (j % 3 === 0) shoot(x + cos(a) * R * .42, y - sin(a) * R * .42, a, 0, 'dot1', { hub, ha: -a, hr: R * .42, om: -1.7, keep: true, fn: hoopBullet });
+    },
+    fn(h) {
+      if (h.t === 72) { h.live = true; h.vx = clamp((player.x - h.x) / ((player.y - h.y) / h.vy), -1.5, 1.5); if (!(abs(h.vx) <= 1.5)) h.vx = 0; sfx('roll'); }
+      if (h.live) { h.x += h.vx; h.y += h.vy; h.m++; if (h.y > 800) h.gone = true; }
+    } };
+  entities.push(hub);
+  return hub;
+}
+function hoopBullet(b) {
+  const h = b.hub; if (!h.live) return;
+  const a = b.ha + b.om * h.om * h.m;
+  b.vx = h.x + cos(a) * b.hr - b.x; b.vy = h.y + sin(a) * b.hr - b.y; if (h.gone) b.gone = true;
+}
+
+// 6 ROLL CALL - the bells call out lanes in order, then ring them in the same order. Listen, remember, hop across.
+const CALLS = [ // lanes struck on each beat. From any free lane, the same or a neighbouring lane is free on the next beat.
+  [[0, 1], [0, 4], [3, 4], [1, 2]],                    // sway left, then right
+  [[0, 1, 2], [0, 1, 4], [0, 3, 4], [2, 3, 4]],        // walk to the left
+  [[1, 2, 3], [0, 2, 4], [1, 2, 3], [0, 2, 4]],        // rock on one side
+  [[0, 1, 3, 4], [0, 1, 2, 4], [0, 1, 2, 4], [0, 1, 2, 3]] ]; // one lane: centre, right, hold, right
+function strike(lane) {   // a column of light the width of the lane; it can hurt for 12 ticks
+  entities.push({ hz: true, kind: 'strike', x: 48 + lane * 96, y: 0, t: 0, fn: e => { if (e.t > 26) e.gone = true; }, hits(p) { return this.t > 4 && this.t < 17 && abs(p.x - this.x) <= 48; } });
+}
+function waveBells(w) {
+  if (w === 0) { W.bell = []; for (let i = 0; i < 5; i++) W.bell.push(enemy('bell', 48 + i * 96, -60 - abs(i - 2) * 22, 1000, 22, e => { glide(e, 48 + i * 96, 56, .08); e.ring = max(0, (e.ring || 0) - 1); e.rot = sin(e.ring * .55) * e.ring * .012; }, { hw: 24, hh: 24, stars: 9 })); }
+  const n = floor((w - BAR) / (BAR * 2)), k = (w - BAR) % (BAR * 2), beat = floor(k / BEAT);   // on the bar: the band plays the same four chimes
+  if (w === 54 || w === 78) { for (const b of W.bell) if (!b.gone) fan(b.x, b.y + 20, aim(b.x, b.y + 20), 3, .3, 2.8, w === 54 ? 'note3' : 'note2'); sfx('throw'); }
+  if (w < BAR || !CALLS[n]) return;
+  if (k % BEAT === 0) {
+    const call = beat < 4, lanes = CALLS[n][beat % 4].filter(i => !W.bell[i].gone);
+    if (call) {
+      for (const i of lanes) { W.bell[i].ring = 26; fx.push({ k: 'lane', under: true, x: 48 + i * 96, y: 0, t: 0, life: BAR + 4, label: String(beat + 1) }); }
+      sfx('bell', { n: beat });
+      for (const i of [0, 1, 2, 3, 4]) if (!lanes.includes(i) && !W.bell[i].gone) { const b = W.bell[i]; fan(b.x, b.y + 20, aim(b.x, b.y + 20), 3, .26, 2.6, 'note' + (beat % 2 ? 2 : 3)); }
+    } else {
+      for (const i of lanes) { strike(i); W.bell[i].ring = 34; }
+      if (lanes.length) { sfx('strike', { n: beat - 4 }); shake = 4; }
+      for (const i of lanes) ring(48 + i * 96, 78, 13, beat * .3 + i, 1.8 + (i % 2) * .5, 'dot' + (i % 2 ? 1 : 4));
+    }
+  }
+}
+
+// 7 TRIGONOMETRY - the corridor is a sine wave. A dotted line plots it before the walls arrive; pi keeps falling down the middle.
+const PI_DIGITS = '31415926535897932384626433832795';
+const wave7 = t => 240 + 118 * sin(t * TAU / 300) * smooth(t / 60) * (1 - .35 * smooth((t - 560) / 100)) + 16 * smooth((t - 330) / 80) * sin(t * TAU / 150);
+const corridorAt = (w, y) => wave7(w - (y + 20) / 3.2), corridorHalf = w => lerp(62, 40, smooth(w / 560));
+function waveSine(w) {
+  if (w === 0) {
+    W.wall = {};
+    for (const s of [-1, 1]) W.wall[s] = enemy('protractor', 240 + s * 140, -60, 1500, 24, e => { glide(e, clamp(corridorAt(W.t, 62) + s * (corridorHalf(W.t) + 66), 30, 450), 62, .2); e.rot = s * .12 * sin(e.t * .15); }, { hw: 34, hh: 20, stars: 12 });
+    W.pi = enemy('pidude', 240, -60, 1050, 20, e => { glide(e, corridorAt(W.t, 70), 70 + 4 * sin(e.t * .1), .3); }, { hw: 24, hh: 22, stars: 10 });
+    fx.push({ k: 'corridor', under: true, x: 0, y: 0, t: 0, life: 260 });
+  }
+  if (w >= 84 && w < 770 && w % 7 === 0) for (const s of [-1, 1]) if (!W.wall[s].gone) // each protractor feeds its own wall from the top edge
+    [[0, 'orb4'], [27, 'dot4'], [58, 'dot3'], [96, 'dot3'], [140, 'dot3'], [190, 'dot3'], [246, 'dot3']].forEach(([d, q]) => { const x = wave7(w) + s * (corridorHalf(w) + d); if (x > -10 && x < 490) shoot(x, -20, DOWN, 3.2, q); });
+  if (w >= 30 && w < 112 && w % 9 === 0 && !W.pi.gone) { const a = aim(W.pi.x, W.pi.y); for (const d of [-.2, 0, .2]) shoot(W.pi.x, W.pi.y + 16, a + d + .12 * sin(w), 3.4, 'needle4'); if (w % 18 === 0) sfx('throw'); }   // hurry into the corridor
+  if (w >= 120 && w < 780 && (w - 120) % 24 === 0 && !W.pi.gone) { const i = (w - 120) / 24; shoot(corridorAt(w, 92) + (i % 2 ? 1 : -1) * corridorHalf(w) * .5, 92, DOWN, 3.2, 'n' + PI_DIGITS[i]); if (i % 2) sfx('tick'); }
+}
+
+// 8 ART CLASS - Miku and GUMI, drawn in the margin, play a duet and swap sides.
+//   Leeks fly out, hang spinning in the middle of the board and shed notes, then fly home. Carrots come in aimed wedges.
+const LEEKS = [[[96, 330], [240, 430], [384, 330]], [[60, 450], [180, 310], [300, 310], [420, 450]], [[150, 290], [330, 290], [80, 470], [400, 470]], [[60, 340], [180, 460], [300, 340], [420, 460]]];
+function waveDoodles(w) {
+  if (w === 0) {
+    W.miku = enemy('miku', -60, 90, 1650, 24, e => {
+      const c = floor(W.t / (BAR * 2)), side = c % 2 ? 1 : -1, sw = smooth((W.t % (BAR * 2)) / 44), solo = W.gumi.gone;
+      const from = W.t < BAR * 2 ? -60 : 240 - side * 128;
+      if (W.t % (BAR * 2) < 45) { e.x = lerp(from, 240 + side * 128, sw); e.y = 112 - 40 * sin(sw * PI); } else e.y = 112 + 5 * sin(e.t * .07);
+      const k = W.t % (BAR * 2); e.cast = k > 44 && k < 74;
+      if (W.t > 860) return;
+      if (k === 48 || solo && k === 144) {
+        sfx('sing', { n: c });
+        const set = LEEKS[(c + (k > 100 ? 1 : 0)) % 4];
+        set.forEach(([tx, ty], i) => {
+          guide([[e.x, e.y], [tx, ty]], 24, { col: '#a8e896', w: 1.5 });
+          shoot(e.x, e.y, 0, 0, 'leek', { keep: true, spin: .26 * (i % 2 ? 1 : -1), sx: e.x, sy: e.y, delay: 0, fn: b => {
+            const t = b.t, home = e.gone || e.leave ? { x: tx + (tx - 240) * 3, y: -80 } : e;
+            let nx = tx, ny = ty;
+            if (t < 44) { const u = smooth(t / 44); nx = lerp(b.sx, tx, u); ny = lerp(b.sy, ty, u) + 30 * sin(u * PI); }
+            else if (t > 128) { const u = smooth((t - 128) / 44); nx = lerp(tx, home.x, u); ny = lerp(ty, home.y, u); if (u >= 1) { b.gone = true; } }
+            else if ((t - 44) % 7 === 0) for (const d of [0, PI]) shoot(b.x + cos(b.t * .19 + d) * 14, b.y + sin(b.t * .19 + d) * 14, b.t * .19 + d + i, 1.7, i % 2 ? 'note2' : 'note3');
+            b.vx = nx - b.x; b.vy = ny - b.y;
+          } });
+        });
+      }
+    }, { hw: 26, hh: 34, body: 16, stars: 14 });
+    W.gumi = enemy('gumi', 540, 90, 1650, 24, e => {
+      const c = floor(W.t / (BAR * 2)), side = c % 2 ? -1 : 1, sw = smooth((W.t % (BAR * 2)) / 44), solo = W.miku.gone;
+      const from = W.t < BAR * 2 ? 540 : 240 - side * 128;
+      if (W.t % (BAR * 2) < 45) { e.x = lerp(from, 240 + side * 128, sw); e.y = 112 + 40 * sin(sw * PI); } else e.y = 112 + 5 * sin(e.t * .07 + 2);
+      const k = W.t % BAR; e.cast = k > 44 && k < 84;
+      if (W.t > 860 || W.t < 40) return;
+      for (const at of solo ? [30, 48, 66, 84] : [36, 60, 84]) {
+        if (k === at) { e.a = aim(e.x, e.y); for (const d of [-.3, 0, .3]) guide([[e.x, e.y], [e.x + cos(e.a + d) * 640, e.y + sin(e.a + d) * 640]], 18, { col: '#ffc089', w: 1.4, grow: 8 }); }
+        if (k === (at + 18) % BAR && e.a !== undefined) { sfx('throw'); for (let j = -3; j <= 3; j++) shoot(e.x - abs(j) * cos(e.a) * 14, e.y - abs(j) * sin(e.a) * 14, e.a + j * .15, 4.3, 'carrot'); }
+      }
+    }, { hw: 24, hh: 34, body: 16, stars: 14 });
+  }
+}
+
+// 9 P.E. - dodgeballs are lobbed in on dotted arcs. Pop one before the top of its arc and it never bursts.
+function dodgeball(side, vx, late, y0 = 372) {
+  const vy = -7.4, g = .1, x0 = side > 0 ? -26 : 506;
+  guide(Array.from({ length: 26 }, (_, i) => { const t = i * 5; return [x0 + side * vx * t, y0 + vy * t + g * t * t / 2]; }), 60, { grow: 22, col: '#ffb3a3', dots: true });
+  enemy('ball', x0, y0, 105, 19, e => {
+    const t = e.t - 26; if (t < 0) return;
+    e.x = x0 + side * vx * t; e.y = y0 + vy * t + g * t * t / 2; e.rot += side * .09;
+    if (t === 74) { // top of the arc
+      sfx('pop'); const a = aim(e.x, e.y);
+      ring(e.x, e.y, 16, a + PI / 16, 2.1, 'orb0'); if (late) ring(e.x, e.y, 16, a, 1.5, 'dot1'); fan(e.x, e.y, a, 3, .12, 3.4, 'needle5');
+    }
+    if (t > 90 && t % 9 === 0 && e.y < 560) for (const s of [-1, 1]) shoot(e.x, e.y, s > 0 ? .25 : PI - .25, 1.15, 'dot0');
+    if (e.y > 690) e.gone = true;
+  }, { stars: 3, self: true });
+}
+function waveDodgeball(w) {
+  const k = w % BAR, n = floor(w / BAR);
+  if (n > 6) return;
+  if (n < 3) { if (k === 0) dodgeball(1, 2.1 + n * .5, n > 0); if (k === 24 && n > 0) dodgeball(n % 2 ? 1 : -1, 3.3 - n * .5, false); if (k === 48) dodgeball(-1, 2.1 + n * .5, n > 0); }
+  else { if (k === 0) { dodgeball(1, 1.6 + (n % 3) * .45, true); dodgeball(-1, 1.6 + (n % 3) * .45, true); } if (k === 48) { dodgeball(1, 2.75, n % 2 > 0); dodgeball(-1, 2.75, n % 2 < 1); } }
+}
+
+// 10 FINAL EXAM - the Red Pen strikes answers out while failed papers flutter down.
+//   Crosses fly apart, circles close in (leave by the gap). Papers can be cleared, but torn paper scatters: do it early.
+function wavePen(w) {
+  if (w % 72 === 24 && w < 680) {
+    const n = (w - 24) / 72, x0 = [90, 390, 240, 330, 150, 420, 60, 270, 200, 360, 120][n % 11];
+    enemy('sheet' + n % 3, x0, -60, 150, 30, e => {
+      e.y += 1.25 + .7 * abs(cos(e.t * .032)); e.x = clamp(x0 + 58 * sin(e.t * .032 + n), 40, 440); e.rot = .34 * cos(e.t * .032 + n);
+      if (e.t % 56 === 40 && e.y < 420) { const a = aim(e.x, e.y); for (const s of [-1, 1]) shoot(e.x + s * 34, e.y + 30, a + s * .1, 2.5, 'x0'); }
+      if (e.y > 720) e.gone = true;
+    }, { hw: 38, hh: 46, body: 26, stars: 3, self: true, die: e => { sfx('tear'); for (let i = 0; i < 12; i++) shoot(e.x, e.y, i * TAU / 12 + .2, 1.1 + (i % 3) * .55, 'tri5', { fn: b => { b.vy = min(b.vy + .018, 2.4); b.vx *= .995; b.rot += .07; } }); } });
+  }
+  if (w === 0) W.pen = enemy('redpen', 240, -90, 1900, 22, e => {
+    const k = (W.t - 60) % BAR, n = floor((W.t - 60) / BAR), hx = 240 + 150 * sin(W.t * .014);
+    if (W.t < 60 || W.t > 740) { glide(e, hx, 88, .06); e.rot = lerp(e.rot, 0, .1); return; }
+    const X = n % 3 !== 2, L = 128;
+    if (k === 0) {
+      e.mx = clamp(player.x, 90, 390); e.my = clamp(player.y, 190, 540); e.mode = X; e.ga = rng.range(-.5, .5) - DOWN;
+      if (X) for (const s of [-1, 1]) guide([[e.mx - s * L, e.my - L], [e.mx + s * L, e.my + L]], 42, { col: '#ff7a78', w: 2.4 });
+      else guide(Array.from({ length: 30 }, (_, i) => { const a = e.ga + .6 + i / 29 * (TAU - 1.2); return [e.mx + cos(a) * 96, e.my + sin(a) * 96]; }), 42, { col: '#ff7a78', w: 2.4, grow: 24 });
+    }
+    // the tip of the pen really travels along each stroke
+    let tx = hx, ty = 88, tilt = 0, down = false;
+    const tip = (x, y) => { tx = x; ty = y - 58; tilt = 0; };
+    if (k >= 22 && k < 36) { const u = smooth((k - 22) / 14); if (e.mode) tip(lerp(hx, e.mx - L, u), lerp(146, e.my - L, u)); else { const a = e.ga + .6; tip(lerp(hx, e.mx + cos(a) * 96, u), lerp(146, e.my + sin(a) * 96, u)); } }
+    if (k >= 36 && k < 60) {
+      down = true;
+      if (e.mode) {
+        const second = k >= 48, s = second ? -1 : 1, u = clamp(((k - 36) % 12) / 8, 0, 1); tip(e.mx - s * L + 2 * s * L * u, e.my - L + 2 * L * u);
+        if ((k - 36) % 12 < 9) { const q = (k - 36) % 12; for (let j = q * 2; j < q * 2 + 2; j++) { const v = j / 17; shoot(e.mx - s * L + 2 * s * L * v, e.my - L + 2 * L * v, 0, 0, 'stick0', { rot: s > 0 ? PI / 4 : PI * .75, wait: 78 - k, fn: b => { if (b.t === b.wait) steer(b, (s > 0 ? PI / 4 : PI * .75) + (j % 2 ? DOWN : -DOWN), .5); if (b.t > b.wait && b.s < 2.1) steer(b, b.a, b.s + .03); } }); } }
+        if (k === 36 || k === 48) sfx('scratch');
+      } else {
+        const u = (k - 36) / 24, a = e.ga + .6 + u * (TAU - 1.2); tip(e.mx + cos(a) * 96, e.my + sin(a) * 96); if (k === 36) sfx('scratch');
+        shoot(e.mx + cos(a) * 96, e.my + sin(a) * 96, a + PI, 0, 'dot0', { wait: 88 - k, fn: b => { if (b.t > b.wait && b.s < 1.5) steer(b, b.a, b.s + .035); } });
+      }
+    }
+    if (down || k >= 22 && k < 36) { e.x = tx; e.y = ty; } else glide(e, hx, 88, .1);
+    e.body = 0;
+    if (k === 78 && n > 2) { fan(e.x, e.y + 40, aim(e.x, e.y + 40), 5, .22, 2.8, 'needle5'); sfx('throw'); }
+  }, { hw: 16, hh: 56, body: 0, stars: 26 });
+}
+
+const WAVES = [
+  { name: 'Homeroom', sub: 'Paper Planes', bars: 8, fn: waveHomeroom },
+  { name: 'Arithmetic', sub: 'Times Table', bars: 9, fn: waveTables },
+  { name: 'Geometry', sub: 'Set Squares', bars: 8, fn: waveSetSquares },
+  { name: 'Penmanship', sub: 'Ruled Lines', bars: 9, fn: wavePencils },
+  { name: 'Drafting', sub: 'Rolling Hoops', bars: 9, fn: waveCompasses },
+  { name: 'Roll Call', sub: 'Listen, Then Move', bars: 9, fn: waveBells },
+  { name: 'Trigonometry', sub: 'Sine Corridor', bars: 9, fn: waveSine },
+  { name: 'Art Class', sub: 'Margin Duet', bars: 10, fn: waveDoodles },
+  { name: 'P.E.', sub: 'Dodgeball', bars: 8, fn: waveDodgeball },
+  { name: 'Final Exam', sub: 'Red Ink', bars: 9, fn: wavePen },
+];
+{ let t = 2 * BAR; for (const v of WAVES) { v.start = t; t += v.bars * BAR; v.end = t; } }
+const STAGE_END = WAVES[9].end + 2 * BAR; // 8832
+
+// ============================================================================
+//  BOSS: KAGAMINE RIN. t = ticks since the attack began; beat = 20, bar = 80.
+// ============================================================================
+let bossTick = 0, bossWait = 0;
+const chalkAt = () => ({ x: boss.x + 34, y: boss.y - 26 });       // tip of her raised chalk
+function moveBoss(x, y) { boss.tx = x; boss.ty = y; }
+function cast(n) { boss.castT = n; }
+
+// NONSPELL 1 - she scribbles strokes left and right. Early bullets are slow, late ones fast, so each stroke
+// leans over as it falls and the leaning sheets cross. Every eighth stroke is a rest, then a big carried 1.
+function atkCarry(t) {
+  const n = floor(t / 40), k = t % 40, s = n % 2 ? 1 : -1;
+  if (t % 160 === 0) moveBoss([240, 150, 240, 330][(t / 160) % 4], 116 + 14 * (n % 3));
+  if (n % 8 === 7) { if (k === 10) { cast(24); const c = chalkAt(); fan(c.x, c.y, aim(c.x, c.y), 5, .34, 3.1, 'big1'); sfx('throw'); } return; }
+  if (k === 0) { cast(20); sfx('scratch'); }
+  if (k < 18) for (let j = k * 2; j < k * 2 + 2; j++) {
+    const u = j / 35, th = DOWN - s * lerp(1.42, -1.42, u);       // the hand travels round in front of her
+    const x = boss.x + cos(th) * 44, y = boss.y + sin(th) * 34;
+    shoot(x, y, th, 1.65 + u * 1.9, s > 0 ? 'stick1' : 'stick3');
+    if (j % 2 === 0) shoot(x, y, th + s * .06, 1.2 + u * 1.5, s > 0 ? 'dot1' : 'dot3');
+    if (t > 320 && j % 2) shoot(2 * boss.x - x, y, PI - th, 2.9 - u * 1.5, s > 0 ? 'dot4' : 'dot2');   // the other hand joins in
+  }
+}
+
+// SPELL 1 - Exam Sign "Can You Solve This?"  A wall of chalk with three doors, each door an answer.
+// Wrong doors are crossed out and seal shut halfway down, so work it out early. A rest follows every question.
+const EXAM = [
+  [{ q: '7 + 5 = ?', a: ['10', '12', '13'], r: 1, v: 2.1 }],
+  [{ q: '9 x 6 = ?', a: ['54', '56', '63'], r: 0, v: 2.25 }],
+  [{ q: '30 / 2 = ?', a: ['12', '16', '15'], r: 2, v: 2.4 }],
+  [{ q: '21 - 8 = ?', a: ['13', '11', '14'], r: 0, v: 2.3 }, { q: '4 x 4 = ?', a: ['8', '16', '12'], r: 1, v: 2.3 }],
+  [{ q: '3 x 3 x 3 = ?', a: ['9', '18', '27'], r: 2, v: 2.4 }, { q: 'WHO ARE YOU?', a: ['LEN', '0', '39'], r: 0, v: 2.4 }],
+];
+const DOORS = [86, 240, 394];
+function examWall(def) {
+  const wall = { hz: true, kind: 'wall', x: 240, y: 26, t: 0, def, sealed: 0, fn(e) {
+    if (e.t < 26) for (let i = 0; i < 29; i++) if (floor(i * .9) === e.t - 1) { const x = 4 + i * 16.9; if (!DOORS.some(d => abs(d - x) < 38)) brick(e, x, 24); }
+    if (e.t === 2) sfx('scratch');
+    if (e.t > 58) e.y += def.v;
+    if (e.y > 236 && !e.sealed) {
+      e.sealed = e.t; sfx('seal');
+      DOORS.forEach((d, i) => { if (i !== def.r) for (let j = -1.5; j <= 1.5; j++) brick(e, d + j * 17, 30, 'block0'); });
+    }
+    if (e.y > 720) e.gone = true;
+  } };
+  entities.push(wall);
+}
+function brick(wall, x, delay, spr = 'block5') { const f = b => { b.vy = wall.y - b.y; if (wall.gone) b.gone = true; }; shoot(x, wall.y, DOWN, 0, spr, { keep: true, delay, dfn: b => { b.y = wall.y; }, fn: f }); }
+function atkExam(t) {
+  const n = floor(t / 384), k = t % 384, set = EXAM[n]; if (!set) return;
+  if (k === 0) { moveBoss(240, 92); cast(50); }
+  set.forEach((d, i) => { if (k === 6 + i * 76) examWall(d); });
+  // she marks while you work: loose digits thrown across the paper
+  if (k >= 60 && k < 310 && k % 30 === 0) {
+    const j = (k - 60) / 30, m = 7 + min(4, n); cast(16); sfx('throw');
+    fan(boss.x, boss.y + 10, DOWN + (j % 2 ? .13 : -.13) + (aim(boss.x, boss.y) - DOWN) * .5, m, .235, 2.7, 'n' + ((n * 3 + j) % 10));
+    if (n > 0) fan(boss.x, boss.y + 10, DOWN + (j % 2 ? -.02 : .02) + (aim(boss.x, boss.y) - DOWN) * .5, m - 1, .235, 2.0, 'dot' + (j % 2 ? 3 : 4));
+  }
+  if (k === 330) { fx.push({ k: 'flower', x: DOORS[set[set.length - 1].r], y: 480, vx: 0, vy: -.4, t: 0, life: 44 }); sfx('correct'); }
+}
+
+// NONSPELL 2 - long division: 8 splits into 4s, into 2s, into 1s. Colour tells you how many splits are left.
+const DIVIDE = { big8: ['big4', .235, 2.25, 34], big4: ['big2', .16, 2.15, 34], big2: ['big1', .1, 0, 0] };
+function divider(b) {
+  const d = DIVIDE[b.spr]; if (!d || b.t !== b.at) return;
+  b.gone = true; if (b.lead) sfx('split');
+  for (const s of [-1, 1]) shoot(b.x, b.y, b.a + s * d[1], d[2] || (s > 0 ? 1.8 : 2.25), d[0], { at: d[3], fn: d[3] ? divider : null, lead: b.lead && s > 0 });
+}
+function atkDivide(t) {
+  const n = floor(t / 60), k = t % 60;
+  if (k === 40) moveBoss([170, 310, 240, 120, 360, 240][n % 6], 104 + 16 * (n % 2));
+  if (k === 0) cast(24);
+  if (k === 6) { sfx('throw'); for (let i = 0; i < 13; i++) shoot(boss.x, boss.y, aim(boss.x, boss.y) + (n % 2 ? .09 * sin(n * 2.1) : TAU / 26) + i * TAU / 13, 2.6, 'big8', { at: 34, fn: divider, lead: i === 0 }); }
+  if (n > 3 && n % 2 && k >= 30 && k < 60 && k % 5 === 0) for (const s of [-1, 1]) shoot(boss.x + s * 26, boss.y, DOWN + s * ((k - 30) * .03 - .05), 3.1, 'stick4');
+}
+
+// SPELL 2 - Graph Sign "A Rose Drawn After School"  r = R cos(k a). She plots it as a guide, it blooms into bullets, and it turns:
+// waltz round with the gap between two petals. Then the petals blow away and you get a moment to breathe (and shoot).
+const ROSES = [{ k: 3, p: 3, turn: 1, col: 'petal0' }, { k: 5, p: 5, turn: -1, col: 'petal4' }, { k: 2, p: 4, turn: 1.5, col: 'petal3' }, { k: 5, p: 5, turn: 2, col: 'petal1' }, { k: 7, p: 7, turn: -2, col: 'petal0' }];
+const RX = 240, RY = 350, RR = 254;
+function rosePoints(k, step) {
+  const pts = [], end = k % 2 ? PI : TAU; let acc = step, px = RR, py = 0;
+  for (let a = 0; a < end; a += .002) { const r = RR * cos(k * a), x = r * cos(a), y = r * sin(a); acc += hypot(x - px, y - py); px = x; py = y; if (acc >= step) { acc = 0; pts.push([atan2(y, x), hypot(x, y), a]); } }
+  return pts;
+}
+function polarRings() { // the polar grid she draws on: it closes in once, then fences the dance floor
+  const have = bullets.filter(b => b.grid).length;
+  if (have > 150) return;
+  for (const b of bullets) if (b.grid) b.fade = 1;
+  [[265, 76], [296, 78], [337, 82]].forEach(([r, n], i) => { for (let j = 0; j < n; j++) { const a0 = j * TAU / n; shoot(0, 0, 0, 0, 'dot5', { grid: true, keep: true, solid: true, t0: 0, x: RX + cos(a0) * (r + 190), y: RY + sin(a0) * (r + 190), fn: b => {
+    const rr = r + 190 * (1 - smooth(b.t / 84)) + (i ? 18 * sin(b.t * .04 + i * PI) : 0), a = a0 + b.t * .0022 * (i % 2 ? 1 : -1); b.vx = RX + cos(a) * rr - b.x; b.vy = RY + sin(a) * rr - b.y; if (!boss.active || boss.phase !== 3) b.gone = true; } }); } });
+}
+function atkRose(t) {
+  const n = floor(t / 384), k = t % 384, R = ROSES[n]; if (!R) return;
+  if (k === 0) {
+    moveBoss(240, 70); cast(90); polarRings(); sfx('plot');
+    W.base = rng.range(0, TAU / R.p) ; W.rose = { rot: W.base, w: 0 };
+    guide(Array.from({ length: 200 }, (_, i) => { const a = i / 199 * (R.k % 2 ? PI : TAU), r = RR * cos(R.k * a); return [RX + r * cos(a + W.base), RY + r * sin(a + W.base)]; }), 104, { grow: 80, col: '#ffc4da', w: 2.4 });
+  }
+  const rose = W.rose; if (!rose) return;
+  if (k === 80) { sfx('bloom'); for (const [a, r] of rosePoints(R.k, 17)) if (r > 20) { const b = shoot(RX + r * cos(a + rose.rot), RY + r * sin(a + rose.rot), a, 0, R.col, { keep: true, delay: 36, ha: a, hr: r, rose, rot: a + rose.rot + DOWN, fn: rosePetal }); b.n = n; } }
+  if (k >= 124 && k < 292) { // three-beat waltz: step, step, hold
+    const u = (k - 124) / 56, step = floor(u), v = smooth((u - step) / .8), total = R.turn * TAU / R.p;
+    rose.rot = W.base + total * (step + v) / 3;
+    if ((k - 124) % 56 === 0) sfx('waltz', { n: step });
+  }
+  if (k >= 130 && k < 290 && (k - 130) % 40 === 0) { cast(14); sfx('throw'); for (const s of [-1, 1]) shoot(boss.x, boss.y + 20, aim(boss.x, boss.y + 20) + s * (.1 + n * .015), 3, 'needle2'); }
+  if (k === 296) { rose.off = true; sfx('scatter'); }
+}
+function rosePetal(b) {
+  const o = b.rose;
+  if (o.off) { if (!b.free) { b.free = true; b.keep = false; b.graceful = true; steer(b, b.ha + o.rot + (b.n % 2 ? -1 : 1) * 1.1, .4); b.life = 150; } b.s = min(3.4, b.s + .045); steer(b, b.a + .004, b.s); return; }
+  const a = b.ha + o.rot; b.vx = RX + b.hr * cos(a) - b.x; b.vy = RY + b.hr * sin(a) - b.y; b.rot = a + DOWN;
+}
+
+// NONSPELL 3 - tangerines are tossed up and burst into wheels of eight segments: sit in the pith between two segments.
+function tossTangerine(tx, ty, ticks, onLand) {
+  const c = chalkAt(), vy = (ty - c.y) / ticks - .5 * .22 * ticks;
+  shoot(c.x, c.y, 0, 0, 'tangerine', { keep: true, spin: .1, vx: (tx - c.x) / ticks, vy, fn: b => { b.vy += .22; if (b.t === ticks) { b.x = tx; b.y = ty; b.vx = b.vy = 0; onLand(b); } } });
+}
+function segmentWheel(x, y, a0, s, per = 5) {
+  for (let i = 0; i < 8; i++) for (let j = 0; j < per; j++) shoot(x, y, a0 + i * TAU / 8 + (j - (per - 1) / 2) * .088, s + .28 * (1 - abs(j - (per - 1) / 2) / ((per - 1) / 2)), 'slice1');
+}
+function atkSegments(t) {
+  const n = floor(t / 80), k = t % 80;
+  if (k === 60) moveBoss([240, 180, 300][n % 3], 96 + 10 * (n % 2));
+  const spots = n % 2 ? [[96, 176], [384, 176], [240, 214]] : [[384, 150], [96, 150], [240, 120]];
+  const i = [0, 16, 32].indexOf(k);
+  if (i >= 0) { cast(16); sfx('throw'); const [x, y] = spots[i]; tossTangerine(x, y, 36, b => { b.gone = true; sfx('pop'); segmentWheel(x, y, DOWN + PI / 8 * ((n + i) % 2) + (i - 1) * .12, 2.15); ring(x, y, n > 4 ? 16 : 8, DOWN + PI / 8 * ((n + i + 1) % 2), 1.6, 'dot0'); }); }
+  if (k === 70) { fan(boss.x, boss.y, aim(boss.x, boss.y), 5, .13, 3.4, 'stick0'); }
+}
+
+// SPELL 3 - Roller Sign "Flatten the Answer Sheet"  Tangerines are set out, the lane is marked, and the road roller squashes
+// them one after another; juice sprays sideways out of the lane in the order they go. Then sideways passes. Then she gets on.
+const LANES3 = [84, 240, 396];
+function rollerDown(x, v, tele) {
+  fx.push({ k: 'track', under: true, x, y: 0, t: 0, life: tele + 40, w: 156 });
+  entities.push({ hz: true, kind: 'rollerF', x, y: -110, t: 0, v, fn(e) {
+    if (e.t < tele) return; if (e.t === tele) { sfx('roller'); }
+    e.y += v; shake = max(shake, 3); if (e.y > 780) e.gone = true;
+    const drum = e.y + 44;
+    for (const b of bullets) if (!b.gone && b.f === 'tangerine' && b.set && abs(b.x - x) < 70 && abs(b.y - drum) < v + 4) squash(b, true);
+  }, hits(p) { return abs(p.x - this.x) < 72 && p.y > this.y - 74 && p.y < this.y + 74; } });
+}
+const juice = q => { q.vy = min(2.7, q.vy + .024); q.vx *= .996; q.rot = atan2(q.vy, q.vx); };
+function squash(b, side) { // a fountain: thrown up and out of the lane, then it rains down in the order they burst
+  b.gone = true; sfx('squash'); fx.push({ k: 'splat', under: true, x: b.x, y: b.y, vx: 0, vy: 0, t: 0, life: 70 });
+  const n = side ? 8 : 6;
+  for (const s of [-1, 1]) for (let j = 0; j < n; j++) {
+    const up = lerp(.35, -1.15, j / (n - 1)), v = lerp(1.5, 2.9, (j * 5 % n) / (n - 1));
+    shoot(b.x, b.y, s > 0 ? up : PI - up, v, j % 2 ? 'dot1' : 'slice1', { fn: juice });
+  }
+}
+function rollerAcross(y, dir, tele, v = 8) {
+  fx.push({ k: 'track', under: true, x: 0, y, t: 0, life: tele + 40, w: 104, side: dir });
+  entities.push({ hz: true, kind: 'rollerS', x: dir > 0 ? -130 : 610, y, dir, t: 0, fn(e) {
+    if (e.t < tele) return; if (e.t === tele) sfx('roller');
+    e.x += dir * v; shake = max(shake, 3); if (e.x < -160 || e.x > 640) e.gone = true;
+    if ((e.t - tele) % 6 === 0 && e.x > 0 && e.x < 480) for (const s of [-1, 1]) shoot(e.x, y + s * 40, s * DOWN - dir * .25, .5, 'dash' + (s > 0 ? 1 : 5), { fn: b => { if (b.s < 1.75) steer(b, b.a, b.s + .022); } });
+    for (const b of bullets) if (!b.gone && b.f === 'tangerine' && b.set && abs(b.y - y) < 54 && abs(b.x - (e.x + dir * 50)) < v + 4) squash(b, false);
+  }, hits(p) { return abs(p.x - this.x) < 84 && abs(p.y - this.y) < 44; } });
+}
+function setTangerine(x, y, ticks) { tossTangerine(x, y, ticks, b => { b.set = true; b.spin = 0; b.fn = q => { if (q.t > ticks + 190) { q.set = false; q.vy = min(2.6, q.vy + .06); q.keep = false; } }; }); }
+function atkRoller(t) {
+  const hpu = boss.hp / boss.maxHp;
+  if (W.stage === undefined) { W.stage = 0; W.t0 = 0; }
+  // moves on by health or by time, always at the end of a pass, so nothing is cut off mid-swing
+  const len = W.stage < 2 ? 320 : 1e9;
+  if (W.stage < 2 && (t - W.t0) && (t - W.t0) % len === 0 && (hpu < [.70, .38][W.stage] || t - W.t0 >= [960, 640][W.stage])) { W.stage++; W.t0 = t; }
+  const u = t - W.t0, c = floor(u / 320), k = u % 320;
+  if (W.stage === 0) {
+    if (k === 0) { moveBoss(240, 92); cast(60); }
+    const lanes = [[0], [2, 1], [1, 0], [2, 0]][c % 4];
+    lanes.forEach((L, i) => {
+      const at = i * 70, x = LANES3[L];
+      for (let j = 0; j < 5; j++) if (k === at + 4 + j * 6) { setTangerine(x + (j % 2 ? 30 : -30), 178 + j * 92, 34); sfx('throw'); }
+      if (k === at + 26) rollerDown(x, 8, 54);
+    });
+    if (k >= 30 && k < 270 && k % 40 === 30) { cast(14); const o = k % 80 < 40 ? .1 : -.1; fan(boss.x, boss.y, aim(boss.x, boss.y) + o, 10, .2, 2.7, 'n' + (k / 10 | 0) % 10); fan(boss.x, boss.y, aim(boss.x, boss.y), 9, .2, 2.0, 'dot' + (k % 80 < 40 ? 3 : 0)); }
+  } else if (W.stage === 1) {
+    if (k === 0) { moveBoss(240, 80); cast(60); }
+    const rows = c % 2 ? [[318, 1, 0], [560, 1, 70], [440, -1, 140]] : [[560, -1, 0], [440, 1, 70], [318, -1, 140]];
+    for (const [y, d, at] of rows) { if (k === at + 10) rollerAcross(y, d, 52, 8.5); [80, 240, 400].forEach((x, j) => { if (k === at + 12 + j * 5) { setTangerine(x, y, 34); sfx('throw'); } }); }
+    if (k >= 40 && k < 240 && k % 40 === 0) { cast(14); ring(boss.x, boss.y, 24, k * .013, 2.3, 'n' + (k / 40) % 10); }
+  } else {
+    // finale: she rides it. Three bars of spinning segments and digits, then two rollers over a row of tangerines, then a breath.
+    boss.ride = true;
+    const q = u % 400, n = floor(u / 400), d = n % 2 ? -1 : 1;
+    if (q === 0) { moveBoss(240, 118); cast(40); }
+    if (q >= 40 && q < 280) {
+      const v = q - 40;
+      if (v % 8 === 0) { for (let i = 0; i < 6; i++) { const a = d * (v * .0105 + v * v * .00001) + i * TAU / 6; for (const e of [0, .1]) shoot(boss.x, boss.y + 30, a + e, 2.3 + e * 2, 'slice1'); } if (v % 16 === 0) sfx('spin'); }
+      if (v % 20 === 10) for (let i = 0; i < 12; i++) shoot(boss.x, boss.y + 30, -d * v * .014 + i * TAU / 12, 1.9, 'n' + (v / 20 | 0) % 10);
+      if (v % 80 === 60) { fan(boss.x, boss.y + 40, aim(boss.x, boss.y + 40), 3, .16, 3.2, 'big1'); sfx('throw'); }
+    }
+    [[200, d > 0 ? 0 : 2], [250, d > 0 ? 2 : 0]].forEach(([at, L]) => { // left then right, or right then left
+      for (let j = 0; j < 4; j++) if (q === at + 4 + j * 6) { setTangerine(LANES3[L] + (j % 2 ? 30 : -30), 200 + j * 100, 34); sfx('throw'); }
+      if (q === at + 10) rollerDown(LANES3[L], 9, 54);
+    });
+  }
+}
+
+const ATTACKS = [
+  { name: 'Carry the One', spell: false, hp: 1350, time: 1200, fn: atkCarry },
+  { name: 'Exam Sign "Can You Solve This?"', spell: true, hp: 1900, time: 1920, fn: atkExam, bg: 'bg_exam' },
+  { name: 'Long Division', spell: false, hp: 1350, time: 1200, fn: atkDivide },
+  { name: 'Graph Sign "A Rose Drawn After School"', spell: true, hp: 1900, time: 1920, fn: atkRose, bg: 'bg_rose' },
+  { name: 'Eight Segments', spell: false, hp: 1350, time: 1200, fn: atkSegments },
+  { name: 'Roller Sign "Flatten the Answer Sheet"', spell: true, hp: 2900, time: 2400, fn: atkRoller, bg: 'bg_road' },
+];
+
+function prepareAttack(i) { // ease in, announce, then start on the next bar of the music
+  boss.phase = i; boss.ready = false; boss.maxHp = boss.hp = ATTACKS[i].hp; boss.timer = 0; boss.ride = false; W = { t: 0 };
+  section = 10 + i; rng.state = (SEED + 7919 * section) | 0; currentAttackName = ATTACKS[i].name;
+  moveBoss(240, 110); bossWait = ATTACKS[i].spell ? 110 : 60;
+  if (ATTACKS[i].spell) { cutin = { t: wipe ? -48 : -1, name: ATTACKS[i].name }; setIntensity(i === 5 ? 3 : 2); } else { say(ATTACKS[i].name); setIntensity(1); }
+  if (i === 5) setTrack('final');
+}
+function updateBoss() {
+  bossTick++;
+  boss.x += (boss.tx - boss.x) * .055; boss.y += (boss.ty - boss.y) * .055;
+  if (boss.flash) boss.flash--; if (boss.castT) boss.castT--;
+  if (wipe) return;
+  if (bossWait > 0 || !boss.ready) { if (--bossWait <= 0 && bossTick % BBAR === 0) { boss.ready = true; boss.timer = 0; } return; }
+  const A = ATTACKS[boss.phase];
+  if (!boss.out) { W.t = boss.timer; A.fn(boss.timer); boss.timer++; }
+  const left = A.time - boss.timer;
+  if (left <= 600 && left > 0 && left % 60 === 0 && left <= 300) sfx('tick');
+  if (hypot(player.x - boss.x, player.y - boss.y) < 18 + player.r) hurtPlayer();
+  if (boss.hp <= 0 || left <= 0) {
+    const beaten = boss.hp <= 0; boss.hp = max(0, boss.hp); boss.ready = false;
+    score += beaten ? 2000 + left * 5 : 0; if (beaten) { sfx('break'); addGauge(12); shake = 10; } else say('Time!');
+    startWipe(beaten ? 2 : 0);
+    if (boss.phase === 5) { boss.active = false; boss.down = 1; stopTrack(); return; }
+    bossWait = 1; boss.next = boss.phase + 1;
+    prepareAttack(boss.next);
+  }
+}
+
+// ============================================================================
+//  DIALOGUE
+// ============================================================================
+const TALK = [
+  ['len', 0, "Rin! There you are. Everyone went home an hour ago. The caretaker wants to lock up."],
+  ['rin', 0, "Then he can wait. One more line and it balances."],
+  ['len', 1, "You said that at lunch. What are you even solving?"],
+  ['rin', 2, "The last question. \"Who are you? Show your work.\" Ten points."],
+  ['len', 1, "That is not on the homework, Rin."],
+  ['rin', 1, "It's on ALL of it! I get the sums right, I get the spelling right, and that one still comes back with a zero!"],
+  ['len', 0, "So leave it blank. I leave loads of them blank, and look how I turned out."],
+  ['rin', 2, "...That is exactly what I'm afraid of."],
+  ['len', 2, "Rude! Fine, pass me some chalk. Two heads, one blackboard."],
+  ['rin', 3, "No copying, Len. Eyes on your own paper, and DODGE!"],
+];
+const EPILOGUE = [
+  ['rin', 2, "...I rubbed it all out. There's nothing left on the board."],
+  ['len', 0, "Good, now there's room. Write your name."],
+  ['rin', 0, "Just my name? That's the whole answer?"],
+  ['len', 3, "Full marks. Come on, last one home cooks dinner."],
+  ['rin', 4, "I'm taking the road roller."],
+];
+const lineTicks = l => l[2].length * 1.15;   // time for the line to finish writing itself
+let talkEnd = null;
+function openTalk(lines, end) { dialogueState = { active: true, lineIndex: 0, timer: 0, lines }; talkEnd = end; setTrack('calm'); }
+
+// ============================================================================
+//  RUN FLOW
+// ============================================================================
+function startRun(sec, keepBest) {
+  entities = []; bullets = []; shots = []; items = []; fx = []; wipe = null; banner = null; cutin = null; W = { t: 0 };
+  Object.assign(player, { x: 240, y: 550, lives: 3, invuln: 90, shootCooldown: 0, ouch: 0, lean: 0, opt: 1 });
+  boss = { x: 240, y: -90, tx: 240, ty: 110, r: 24, hp: 0, maxHp: 0, phase: 0, timer: 0, active: false };
+  score = 0; chain = 0; chainT = 0; stars = 0; grazes = 0; gauge = sec ? 50 : 0; penT = 0; deaths = 0; nextExtend = 40; shake = 0;
+  dialogueState = { active: false, lineIndex: 0, timer: 0, lines: [] };
+  rng.state = SEED; currentTick = 0; runTicks = 0; bossTick = 0; section = sec; scene = 'play'; isPaused = false; setPenMusic(false);
+  if (sec < 10) { stageTime = sec ? WAVES[sec].start : 0; currentAttackName = sec ? WAVES[sec].name : 'Morning Bell'; setTrack('stage', stageTime); if (!sec) sfx('chime'); }
+  else { stageTime = STAGE_END; boss.active = true; setTrack('boss'); prepareAttack(sec - 10); boss.tx = 240; }
+}
+function progress() { return section < 10 ? .5 * clamp(stageTime / STAGE_END, 0, 1) : .5 + .5 * (section - 10 + (boss.maxHp ? 1 - boss.hp / boss.maxHp : 0)) / 6; }
+function endRun(how) {
+  scene = how; menuTick = 0; W.at = progress(); W.best = bestProgress; bestProgress = max(bestProgress, how === 'clear' ? 1 : W.at);
+  if (how === 'clear') { setTrack('calm'); sfx('chime'); } else { setTrack('calm'); }
+}
+function updateStage() {
+  const t = stageTime - 1;
+  if (t < WAVES[0].start) { if (t === 0) say('The Lost One\'s Blackboard'); return; }
+  for (let i = 0; i < 10; i++) {
+    const v = WAVES[i];
+    if (t === v.start) { dismissAll(); section = i; W = { t: 0 }; rng.state = (SEED + 7919 * i) | 0; currentAttackName = v.name + ': ' + v.sub; fx.push({ k: 'period', x: 0, y: 0, t: 0, life: 100, n: i + 1, name: v.name, sub: v.sub }); setIntensity([1, 1, 2, 2, 2, 1, 2, 2, 2, 3][i]); }
+    if (t >= v.start && t < v.end) { W.t = t - v.start; v.fn(W.t); }
+  }
+  if (t === WAVES[9].end) { dismissAll(); currentAttackName = 'After School'; setIntensity(0); }
+  if (t >= STAGE_END - 60 && boss.y < 100) { boss.ty = 120; boss.y += (120 - boss.y) * .05; }
+  if (t >= STAGE_END && (!bullets.length && !entities.length || t > STAGE_END + 300)) openTalk(TALK, 'boss');
+}
+
+function updateMenu() {
+  menuTick++;
+  if (scene === 'title') {
+    if (taps['arrowright'] || taps['d']) { menuSection = (menuSection + 1) % 16; sfx('tick'); }
+    if (taps['arrowleft'] || taps['a']) { menuSection = (menuSection + 15) % 16; sfx('tick'); }
+    if (taps['z'] || taps['enter']) startRun(menuSection);
+  } else if (menuTick > 30) {
+    if (taps['r']) startRun(0);
+    else if (taps['z'] || taps['enter']) { if (scene === 'over') { continues++; startRun(section); } else { scene = 'title'; menuSection = 0; } }
+    else if (taps['escape']) scene = 'title';
+  }
+}
+
+function update() {
+  if (scene !== 'play') isPaused = false;   // nothing to pause on the title or the end screens
+  if (isPaused || dialogueState.active) {
+    if (dialogueState.active && !isPaused) {
+      dialogueState.timer++;
+      const line = dialogueState.lines[dialogueState.lineIndex], full = lineTicks(line);
+      if (taps['z'] && dialogueState.timer < full) dialogueState.timer = full;             // first press: show the whole line
+      else if (taps['z'] || dialogueState.timer > full + 240) {                            // second press, or a long wait: next line
+        dialogueState.lineIndex++;
+        dialogueState.timer = 0;
+        if (dialogueState.lineIndex >= dialogueState.lines.length) {
+          dialogueState.active = false;
+          if (talkEnd === 'boss') {
+            boss.active = true;
+            boss.hp = ATTACKS[0].hp;
+            boss.maxHp = ATTACKS[0].hp;
+            bossTick = 0; setTrack('boss'); prepareAttack(0);
+          } else endRun('clear');
+        } else sfx('tick');
+      }
+    }
+    taps = {};
+    return;
+  }
+  if (scene !== 'play') { updateMenu(); updateFx(); taps = {}; return; }
+  currentTick++;
+  stageTime++;
+
+  updatePlayer();
+  if (wipe) updateWipe();
+  if (section < 10) updateStage();
+  if (boss.active) updateBoss();
+  if (boss.down) { boss.down++; boss.y += .15; if (boss.down % 8 === 0 && boss.down < 90) { dust(boss.x + fxRng.range(-30, 30), boss.y + fxRng.range(-30, 30), 4); sfx('hit'); } if (boss.down === 150 && scene === 'play') openTalk(EPILOGUE, 'clear'); }
+  updateShots();
+  updateEntities();
+  if (!wipe) updateBullets();
+  updateItems();
+  updateFx();
+  taps = {};
+}
+
+// ============================================================================
+//  AUDIO. Original music, synthesised sample by sample at load (in a worker, so the title stays smooth).
+//  Stage: 92 bars at 150 BPM, one section per wave. Boss: 180 BPM loop. Final spell: its own faster arrangement.
+//  All of it grows out of the school chime (E C D G - the old Westminster tune).
+// ============================================================================
+function SYNTH() {
+  const SR = 32000, TAU = Math.PI * 2, tanh = Math.tanh, exp = Math.exp, sin = Math.sin, PI = Math.PI;
+  let seed = 9; const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return seed / 0x3fffffff - 1; }; // noise source, seeded
+  const hz = m => 440 * Math.pow(2, (m - 69) / 12);
+  const NOTE = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  const midi = s => { let n = NOTE[s[0]], i = 1; if (s[1] === '#') { n++; i++; } else if (s[1] === 'b') { n--; i++; } return n + 12 * (+s.slice(i) + 1); };
+  const CH = { m: [0, 3, 7], M: [0, 4, 7], 7: [0, 4, 7, 10], m7: [0, 3, 7, 10], M7: [0, 4, 7, 11] };
+  const chord = s => { const m = s.match(/^([A-G][#b]?)(m7|M7|m|7|)$/); let r = midi(m[1] + '2'); if (r < 40) r += 12; return { r: r > 47 ? r - 12 : r, iv: CH[m[2] || 'M'] }; };
+
+  // --- one-shots ---
+  const shot = (len, f) => { const b = new Float32Array(len * SR | 0); f(b); return b; };
+  const kit = {
+    K: shot(.26, b => { let p = 0; for (let i = 0; i < b.length; i++) { const t = i / SR; p += (46 + 130 * exp(-t * 34)) / SR; b[i] = tanh((sin(p * TAU) * exp(-t * 13) * 1.6 + rnd() * exp(-t * 320) * .5) * 1.3); } }),
+    S: shot(.24, b => { let l = 0, h = 0; for (let i = 0; i < b.length; i++) { const t = i / SR, n = rnd(); l += (n - l) * .55; h += (l - h) * .10; b[i] = tanh(((l - h) * 1.5 * exp(-t * 19) + sin(TAU * (188 * t + 1.2 * (1 - exp(-t * 60)))) * .7 * exp(-t * 24)) * 1.5); } }),
+    H: shot(.06, b => { let l = 0; for (let i = 0; i < b.length; i++) { const n = rnd(); l += (n - l) * .45; b[i] = (n - l) * exp(-i / SR * 75); } }),
+    O: shot(.28, b => { let l = 0; for (let i = 0; i < b.length; i++) { const n = rnd(); l += (n - l) * .42; b[i] = (n - l) * exp(-i / SR * 12); } }),
+    C: shot(1.9, b => { let l = 0; for (let i = 0; i < b.length; i++) { const t = i / SR, n = rnd(); l += (n - l) * .35; b[i] = ((n - l) * .8 + .12 * sin(t * 21500 + 3 * sin(t * 13100))) * exp(-t * 2.6); } }),
+    T: shot(.3, b => { let p = 0; for (let i = 0; i < b.length; i++) { const t = i / SR; p += (95 + 85 * exp(-t * 18)) / SR; b[i] = tanh(sin(p * TAU) * exp(-t * 11) * 1.6); } }),
+    R: shot(.10, b => { let l = 0, h = 0; for (let i = 0; i < b.length; i++) { const t = i / SR; l += (rnd() - l) * .7; h += (l - h) * .3; b[i] = (l - h) * exp(-t * 40) + sin(TAU * 1700 * t) * .3 * exp(-t * 90); } }),
+  };
+  const DR = { // 16 steps a bar: K kick, S snare, H hat, O open hat, C crash, T tom, R rim
+    off: {}, hats: { H: 'x.x.x.x.x.x.x.x.' }, soft: { K: 'x.......x.x.....', R: '....x.......x...', H: 'x.x.x.x.x.x.x.x.' },
+    verse: { K: 'x..x..x...x.x...', S: '....x.......x...', H: 'x.x.x.x.x.x.x.x.' }, verse2: { K: 'x..x..x.x..x..x.', S: '....x..x....x..x', H: 'x.xxx.x.x.xxx.x.' },
+    chorus: { K: 'x.x...x.x.x...x.', S: '....x.......x...', O: '..x...x...x...x.', H: 'x...x...x...x...' }, chorusC: { K: 'x.x...x.x.x...x.', S: '....x.......x...', O: '..x...x...x...x.', C: 'x...............' },
+    half: { K: 'x.....x.........', S: '........x.......', H: 'x...x...x...x...' }, halfC: { K: 'x.....x.........', S: '........x.......', H: 'x...x...x...x...', C: 'x...............' },
+    blast: { K: 'x.x.x.x.x.x.x.x.', S: '..x...x...x...x.', H: 'x.x.x.x.x.x.x.x.' }, blastC: { K: 'x.x.x.x.x.x.x.x.', S: '..x...x...x...x.', O: 'x.x.x.x.x.x.x.x.', C: 'x...............' },
+    fill: { K: 'x...x...x...x...', S: '....x.x.x.xxxxxx', T: '.......x.x......' }, build: { K: 'x...x...x...x...', S: 'x.x.x.x.xxxxxxxx' }, hit: { K: 'x...............', C: 'x...............' } };
+
+  function render(song) {
+    const spb = 60 / song.bpm, bar = spb * 4, st = spb / 4, total = song.sections.reduce((a, s) => a + s.ch.length, 0), N = Math.round(total * bar * SR);
+    const L = new Float32Array(N), R = new Float32Array(N), lead = new Float32Array(N), gL = new Float32Array(N), gR = new Float32Array(N), wet = new Float32Array(N), wetLead = new Float32Array(N), duck = new Float32Array(N).fill(1);
+    const add = (buf, at, gl, gr, send) => { let i0 = at * SR | 0; for (let i = 0; i < buf.length; i++) { let j = i0 + i; if (j >= N) { if (!song.loop) break; j -= N; } const v = buf[i]; L[j] += v * gl; R[j] += v * gr; if (send) wet[j] += v * send; } };
+    // plucked string (Karplus-Strong) into any pair of buses
+    function pluck(A, B, at, dur, f, amp, bright, damp, pa, pb, send) {
+      const D = SR / f - .5, n = Math.floor(D), fr = D - n, buf = new Float32Array(n + 2); let l = 0; for (let i = 0; i < n + 2; i++) { l += (rnd() - l) * bright; buf[i] = l; }
+      let idx = 0, prev = 0; const i0 = at * SR | 0, len = Math.min(dur * SR | 0, (dur + .05) * SR | 0), rel = .02 * SR;
+      for (let i = 0; i < len; i++) { const a = buf[idx], b = buf[(idx + 1) % (n + 1)], v = b + (a - b) * fr, o = (v * .5 + prev * .5) * damp; prev = v; buf[idx] = o; idx = (idx + 1) % (n + 1); let j = i0 + i; if (j >= N) { if (!song.loop) break; j -= N; } const e = i > len - rel ? (len - i) / rel : 1, y = v * amp * e; A[j] += y * pa; if (B) B[j] += y * pb; if (send) wet[j] += y * send; }
+    }
+    function piano(at, dur, m, amp, pan) { // six slightly stretched partials, each dying at its own rate
+      const f = hz(m), len = Math.min(dur + .5, 2.6) * SR | 0, i0 = at * SR | 0, P = 6, s = [], c = [], w = [], d = [], a = [];
+      for (let k = 1; k <= P; k++) { const ff = f * k * Math.sqrt(1 + .0006 * k * k); if (ff > 14000) break; const q = TAU * ff / SR; s.push(0); c.push(1); w.push([Math.cos(q), sin(q)]); d.push(exp(-(1.5 + k * 1.15 + m * .018) / SR)); a.push([1, .62, .34, .26, .14, .09][k - 1]); }
+      const rel = dur * SR, gl = amp * (1 - pan * .5), gr = amp * (1 + pan * .5);
+      for (let i = 0; i < len; i++) { let v = 0; for (let k = 0; k < s.length; k++) { const [cw, sw] = w[k], ns = s[k] * cw + c[k] * sw; c[k] = (c[k] * cw - s[k] * sw) * d[k]; s[k] = ns * d[k]; v += s[k] * a[k]; } if (i < 160) v = v * i / 160 + rnd() * .12 * (1 - i / 160); if (i > rel) v *= exp(-(i - rel) / SR * 11); let j = i0 + i; if (j >= N) { if (!song.loop) break; j -= N; } L[j] += v * gl; R[j] += v * gr; wet[j] += v * amp * .28; }
+    }
+    function bell(at, m, amp, dur = 2.4) { const f = hz(m), len = dur * SR | 0, i0 = at * SR | 0, P = [[.5, .5, 1.1], [1, 1, 1.5], [1.19, .45, 2], [1.5, .34, 2.4], [2, .5, 2.8], [2.74, .28, 4], [4.07, .15, 6]]; for (let i = 0; i < len; i++) { const t = i / SR; let v = 0; for (const [r, a, d] of P) v += sin(TAU * f * r * t) * a * exp(-t * d); v *= Math.min(1, i / 60) * amp * .5; let j = i0 + i; if (j >= N) { if (!song.loop) break; j -= N; } L[j] += v; R[j] += v * .9; wet[j] += v * .5; } }
+    function pad(at, dur, notes, amp) { const len = dur * SR | 0, i0 = at * SR | 0; notes.forEach((m, q) => { const f = hz(m), ph = [0, .3, .6], dt = [.996, 1, 1.0045]; let l = 0, l2 = 0; for (let i = 0; i < len; i++) { let v = 0; for (let k = 0; k < 3; k++) { ph[k] += f * dt[k] / SR; if (ph[k] > 1) ph[k]--; v += ph[k] * 2 - 1; } l += (v - l) * .13; l2 += (l - l2) * .13; const e = Math.min(1, i / (.18 * SR), (len - i) / (.16 * SR)); const y = l2 * amp * e; let j = i0 + i; if (j >= N) { if (!song.loop) break; j -= N; } L[j] += y * (q % 2 ? 1.1 : .7) * duck[j]; R[j] += y * (q % 2 ? .7 : 1.1) * duck[j]; wet[j] += y * .3; } }); }
+    function bassNote(at, dur, m, amp) { const f = hz(m), len = dur * SR | 0, i0 = at * SR | 0; let p = 0, l = 0, l2 = 0; for (let i = 0; i < len; i++) { const t = i / SR; p += f / SR; if (p > 1) p--; const v = (p * 2 - 1) * .8 + sin(p * TAU) * .9, c = .05 + .20 * exp(-t * 14); l += (v - l) * c; l2 += (l - l2) * (c + .12); const e = Math.min(1, i / 60, (len - i) / 200), y = tanh(l2 * 1.9) * amp * e; let j = i0 + i; if (j >= N) { if (!song.loop) break; j -= N; } L[j] += y; R[j] += y; } }
+
+    // the singer: a band-limited buzz through moving vowel formants, with glide, vibrato and breath
+    const VOW = { a: [850, 1350, 2850], i: [380, 2400, 3150], u: [400, 1050, 2650], e: [580, 2000, 2850], o: [520, 950, 2700] };
+    function sing(notes, amp, shift, body) {
+      let ph = 0, ph2 = 0, f = 0, y1 = [0, 0, 0], y2 = [0, 0, 0], x1 = 0, x2 = 0, F = VOW.a.slice(), env = 0, vt = 0, lp = 0, nn = 0;
+      for (let q = 0; q < notes.length; q++) {
+        const [at, dur, m, vw] = notes[q], tgt = hz(m), nxt = notes[q + 1], legato = nxt && Math.abs(nxt[0] - at - dur) < .02, i0 = Math.round(at * SR), len = Math.round(dur * SR), V = VOW[vw].map(x => x * shift);
+        if (!f || env < .05) f = tgt * .94; vt = 0;
+        for (let i = 0; i < len + (legato ? 0 : .08 * SR); i++) {
+          const t = i / SR, gate = i < len * (legato ? 1 : .94); f += (tgt - f) * .0045; if (t > .16) vt = Math.min(1, vt + 1 / (.2 * SR));
+          const ff = f * (1 + .0085 * vt * sin(TAU * 5.7 * t)), inc = ff / SR; ph += inc; if (ph >= 1) ph -= 1; ph2 += inc * .5; if (ph2 >= 1) ph2 -= 1;
+          let s = 2 * ph - 1; if (ph < inc) { const z = ph / inc; s -= z + z - z * z - 1; } else if (ph > 1 - inc) { const z = (ph - 1) / inc; s -= z * z + z + z + 1; }
+          lp += (s - lp) * .42; nn += (rnd() - nn) * .5; const src = lp + nn * .035;
+          const dip = i < .03 * SR ? .35 + .65 * i / (.03 * SR) : 1; env += ((gate ? 1 : 0) - env) * (gate ? .0040 : .0022);
+          let v = 0; if (!(i & 31)) for (let k = 0; k < 3; k++) F[k] += (V[k] - F[k]) * .09;
+          for (let k = 0; k < 3; k++) { const w = TAU * F[k] / SR, bw = [90, 130, 190][k], r = 1 - PI * bw / SR, g = (1 - r * r) * .5; const y = g * (src - x2) + 2 * r * Math.cos(w) * y1[k] - r * r * y2[k]; y2[k] = y1[k]; y1[k] = y; v += y * [3.0, 2.5, 1.7][k]; }
+          x2 = x1; x1 = src; v += src * .10 + (ph2 < .5 ? body : -body) * .20;
+          let j = i0 + i; if (j >= N) { if (!song.loop) break; j -= N; } const o = v * env * dip * amp; lead[j] += o; wetLead[j] += o * .34;
+        }
+      }
+    }
+    const line = (bars, tr, at0, vow) => { const out = []; let k = 0; bars.forEach((b, i) => { let s = 0; for (const tk of b.split(' ')) { const [n, d] = tk.split(':'); if (n !== 'r') out.push([at0 + i * bar + s * st, +d * st, midi(n) + tr, vow[k++ % vow.length]]); s += +d; } if (s !== 16) throw new Error('bar adds up to ' + s + ': ' + b); }); return out; };
+
+    let at = 0; const map = [];
+    for (const S of song.sections) for (let b = 0; b < S.ch.length; b++) { // kick map first, everything sustained ducks under it
+      const D = DR[(S.dr || ['off'])[b % (S.dr || ['off']).length]]; if (D.K) for (let i = 0; i < 16; i++) if (D.K[i] === 'x') { const j0 = (at + b * bar + i * st) * SR | 0; for (let j = 0; j < .12 * SR && j0 + j < N; j++) duck[j0 + j] = Math.min(duck[j0 + j], .55 + .45 * j / (.12 * SR)); } if (b === S.ch.length - 1) at += S.ch.length * bar; }
+    at = 0;
+    for (const S of song.sections) {
+      const tr = S.tr || 0, v = S.vol || 1;
+      S.ch.forEach((cs, b) => {
+        const t0 = at + b * bar, parts = cs.split('/'), D = DR[(S.dr || ['off'])[b % (S.dr || ['off']).length]];
+        for (const k in D) for (let i = 0; i < 16; i++) if (D[k][i] === 'x') { const ac = i % 4 === 0 ? 1 : .72, g = { K: .72, S: .56, H: .15, O: .15, C: .24, T: .5, R: .34 }[k] * (k === 'K' ? 1 : ac) * v, p = { K: 0, S: 0, H: .25, O: -.25, C: .15, T: (i % 8) / 8 - .4, R: -.2 }[k]; add(kit[k], t0 + i * st, g * (1 - p), g * (1 + p), k === 'S' ? g * .16 : k === 'C' ? g * .2 : 0); }
+        parts.forEach((cn, pi) => {
+          const c = chord(cn), pl = bar / parts.length, tp = t0 + pi * pl, steps = 16 / parts.length, r = c.r + tr, up = c.iv.map(x => { let m = r + x + 24; while (m > 72) m -= 12; while (m < 58) m += 12; return m; }).sort((x, y) => x - y);
+          map.push([tp, r % 12, c.iv]);
+          // bass
+          const bp = { eighth: 'x.x.x.x.x.x.x.x.', sync: 'x..x..x.x..x..x.', hold: 'x...............', walk: 'x...x...x...x...', drive: 'x.xxx.xxx.xxx.xx' }[S.bass];
+          if (bp) for (let i = 0; i < steps; i++) if (bp[i] === 'x') { let n = 1; while (i + n < steps && bp[i + n] !== 'x') n++; const oct = S.bass === 'walk' ? [0, 7, 12, 7][(i / 4) % 4] : S.bass === 'sync' && i > 11 ? 12 : 0; bassNote(tp + i * st, n * st * .92, (r > 42 ? r - 12 : r) + oct, .32 * v); }
+          // guitars: two takes, panned apart, run through one amp each below
+          const gp = { mute: 'm.m.m.m.m.m.m.m.', chug: 'x..mm.x.mmx.m.mm', open: 'x.....x...x.x...', gallop: 'x.mmx.mmx.mmx.mm', ring: 'x...............', punk: 'x.x.x.x.x.x.x.x.' }[S.gtr];
+          if (gp) for (let i = 0; i < steps; i++) if (gp[i] !== '.') { let n = 1; while (i + n < steps && gp[i + n] === '.') n++; const mu = gp[i] === 'm'; for (const [bus, det] of [[gL, .9975], [gR, 1.0025]]) for (const [iv, a] of [[0, 1], [7, .8], [12, .7]]) pluck(bus, null, tp + i * st + rnd() * .003 + .003, mu ? .10 : n * st * .98, hz((r > 38 ? r : r + 12) + iv) * det, a * (mu ? .55 : .62) * v, mu ? .35 : .8, mu ? .975 : .9985, 1, 0, 0); }
+          // piano
+          const pc = S.pno, pv = .15 * v * (S.pv || 1);
+          if (pc === 'arp') for (let i = 0; i < steps; i++) piano(tp + i * st, st * 1.6, up[[0, 1, 2, 1, 0, 2, 1, 2][i % 8] % up.length] + (i % 8 > 4 ? 12 : 0), pv * (i % 4 ? .75 : 1), (i % 4) / 4 - .4);
+          if (pc === 'run') for (let i = 0; i < steps; i++) { const sc = up.concat(up.map(x => x + 12)); piano(tp + i * st, st * 1.2, sc[[0, 2, 1, 3, 2, 4, 3, 5, 4, 3, 5, 4, 2, 3, 1, 2][i] % sc.length] + 12 * ((i >> 3) & 0), pv * (i % 4 ? .8 : 1.15), sin(i) * .4); }
+          if (pc === 'stab') for (const i of [0, 3, 6, 10, 12]) if (i < steps) up.forEach((m, q) => piano(tp + i * st, st * 1.5, m + (q ? 0 : 12), pv * .7, q * .3 - .3));
+          if (pc === 'slow') { [0, 4, 6, 8, 12, 14].forEach((i, q) => { if (i < steps) piano(tp + i * st, st * 5, up[[0, 1, 2, 1, 2, 0][q] % up.length], pv * 1.1, q * .15 - .3); }); piano(tp, pl, r + (r < 45 ? 12 : 0), pv * 1.3, -.2); }
+          if (S.pad) pad(tp, pl, up, .05 * v * S.pad);
+        });
+        if (S.bells) { const m = S.bells[b % S.bells.length]; m && m.split(' ').forEach((n, i, a) => n !== 'r' && bell(t0 + i * bar / a.length, midi(n) + tr, .20 * v * (S.bv || 1))); }
+      });
+      for (const V of S.vox || []) sing(line(V.n, tr + (V.tr || 0), at + (V.at || 0) * bar, V.w || ['a', 'o', 'e', 'a', 'i', 'a', 'u', 'o']), (V.v || 1) * .34, V.f || 1.12, V.b === undefined ? .5 : V.b);
+      at += S.ch.length * bar;
+    }
+    // amps: drive, then a speaker-ish band
+    for (const [g, out, oth] of [[gL, L, R], [gR, R, L]]) { let h = 0, a = 0, b = 0, c = 0; for (let i = 0; i < N; i++) { h += (g[i] - h) * .022; const d = tanh((g[i] - h) * 6.5); a += (d - a) * .46; b += (a - b) * .46; c += (b - c) * .018; const y = (b - c) * .23 * (.6 + .4 * duck[i]); out[i] += y; oth[i] += y * .18; wet[i] += y * .06; } }
+    // a small hall
+    const comb = (src, d, fb, dst) => { const b = new Float32Array(d); let l = 0, k = 0; for (let i = 0; i < src.length; i++) { const y = b[k]; l += (y - l) * .55; b[k] = src[i] + l * fb; dst[i] += y; if (++k === d) k = 0; } };
+    const allp = (x, d) => { const b = new Float32Array(d); let k = 0; for (let i = 0; i < x.length; i++) { const y = b[k], v = x[i] + y * .5; b[k] = v; x[i] = y - v * .5; if (++k === d) k = 0; } };
+    const hall = (src, offs) => { const o = new Float32Array(N); for (const d of offs) comb(src, d, .80, o); allp(o, 401); allp(o, 163); return o; };
+    const wl = hall(wet, [1129, 1277, 1427, 1559]), wr = hall(wet, [1153, 1301, 1453, 1583]), wv = hall(wetLead, [1187, 1327, 1489, 1613]);
+    const dl = Math.round(spb * .75 * SR); for (let i = 0; i < N; i++) { L[i] += wl[i] * .22; R[i] += wr[i] * .22; lead[i] += wv[i] * .20; } for (let i = N - 1; i >= dl; i--) lead[i] += lead[i - dl] * .16;
+    // level: the loudest 10 ms sits just under a soft limiter
+    let pk = 0; for (let i = 0; i < N; i += 3) pk = Math.max(pk, Math.abs(L[i] + lead[i] * .7), Math.abs(R[i] + lead[i] * .7)); const g = song.gain / pk; for (let i = 0; i < N; i++) { L[i] = tanh(L[i] * g); R[i] = tanh(R[i] * g); lead[i] = tanh(lead[i] * g); }
+    return { L, R, lead, sr: SR, dur: N / SR, map };
+  }
+
+  // --- the songs (a bar is 16 steps; note:length) ------------------------------
+  const CHIME = ['E5 C5 D5 G4', 'G4 D5 E5 C5', 'E5 D5 C5 G4', 'G4 D5 E5 C5'];
+  const V1 = ['A4:2 A4:1 C5:1 B4:2 A4:2 G4:2 A4:2 E4:4', 'G4:2 G4:1 B4:1 A4:2 G4:2 E4:4 r:4', 'F4:2 A4:2 C5:2 A4:2 B4:2 C5:2 D5:4', 'B4:2 D5:2 C5:2 B4:2 G4:4 r:4'];
+  const V2 = ['A4:2 A4:1 C5:1 B4:2 A4:2 C5:2 D5:2 E5:4', 'D5:2 B4:2 G4:2 B4:2 E4:4 r:4', 'F4:2 A4:2 C5:2 D5:2 E5:3 D5:1 C5:2 A4:2', 'B4:6 G#4:2 B4:4 r:4'];
+  const CHO = ['r:2 A4:2 C5:2 D5:2 E5:3 D5:1 C5:2 D5:2', 'D5:3 E5:1 D5:2 B4:2 G4:4 B4:2 D5:2', 'E5:3 D5:1 E5:2 G5:2 B5:3 A5:1 G5:2 E5:2', 'A5:4 G5:2 E5:2 C5:4 r:4', 'r:2 A4:2 C5:2 D5:2 E5:3 D5:1 C5:2 D5:2', 'G5:3 A5:1 G5:2 D5:2 E5:4 D5:2 B4:2', 'C5:3 D5:1 E5:2 G5:2 E5:3 D5:1 C5:2 B4:2', 'B4:4 C5:2 D5:2 E5:4 G#5:4'];
+  const HAR = ['r:2 F4:2 A4:2 B4:2 C5:3 B4:1 A4:2 B4:2', 'B4:3 C5:1 B4:2 G4:2 D4:4 G4:2 B4:2', 'B4:3 B4:1 B4:2 E5:2 G5:3 E5:1 E5:2 B4:2', 'E5:4 E5:2 C5:2 A4:4 r:4', 'r:2 F4:2 A4:2 B4:2 C5:3 B4:1 A4:2 B4:2', 'B4:3 D5:1 B4:2 B4:2 B4:4 B4:2 G4:2', 'G4:3 B4:1 C5:2 E5:2 C5:3 B4:1 G4:2 G4:2', 'G#4:4 A4:2 B4:2 B4:4 E5:4'];
+  const PRE = ['D5:2 F5:2 E5:2 D5:2 A4:4 r:4', 'E5:2 G5:2 F5:2 E5:2 B4:4 r:4', 'F5:2 A5:2 G5:2 F5:2 C5:2 F5:2 A5:4', 'G5:6 D5:2 B4:4 r:4', 'D5:2 F5:2 E5:2 D5:2 A4:2 D5:2 F5:4', 'E5:2 G5:2 F#5:2 G5:2 B5:4 G5:2 E5:2', 'A5:3 G5:1 F5:2 C5:2 F5:4 G5:2 A5:2', 'G#5:4 E5:2 G#5:2 B5:6 r:2'];
+  const A8 = ['Am', 'Em', 'F', 'G', 'Am', 'Em', 'F', 'E7'], C8 = ['F', 'G', 'Em', 'Am', 'F', 'G', 'C', 'E7'];
+  const SOLO = ['A5:1 G5:1 E5:1 G5:1 A5:2 C6:2 B5:1 A5:1 G5:2 E5:4', 'G5:1 E5:1 D5:1 E5:1 G5:2 A5:2 G5:4 E5:4', 'D5:1 E5:1 G5:1 A5:1 B5:2 A5:1 G5:1 D5:2 G5:2 B5:4', 'A5:3 F#5:1 D5:2 F#5:2 A5:4 r:4'];
+  const stage = { bpm: 150, loop: false, gain: 1.75, sections: [
+    { ch: ['C/F', 'Am/E7'], bells: CHIME.slice(0, 2), bv: 1.5, pno: 'slow', pad: .8, dr: ['off', 'build'] },
+    { ch: A8, dr: ['verse'], bass: 'eighth', gtr: 'mute', pno: 'arp', vox: [{ n: V1, at: 4, v: .8, w: ['u', 'a', 'o', 'a'] }] },
+    { ch: [...A8, 'E7'], dr: ['verse', 'verse', 'verse', 'verse', 'verse', 'verse', 'verse', 'verse', 'fill'], bass: 'sync', gtr: 'mute', pno: 'stab', vox: [{ n: [...V1, ...V2] }] },
+    { ch: C8, dr: ['chorusC', 'chorus', 'chorus', 'chorus'], bass: 'drive', gtr: 'open', pno: 'arp', pad: 1, vox: [{ n: CHO, v: 1.1 }] },
+    { ch: ['Am', 'C', 'G', 'D', 'Am', 'C', 'G', 'D', 'E7'], dr: ['verse2', 'verse2', 'verse2', 'verse2', 'verse2', 'verse2', 'verse2', 'verse2', 'fill'], bass: 'eighth', gtr: 'chug', pno: 'run', pv: 1.25, vox: [{ n: SOLO, at: 4, v: 1, w: ['i', 'e', 'i', 'u'], b: .9 }] },
+    { ch: [...A8, 'E7'], dr: ['soft', 'soft', 'verse', 'verse', 'verse2', 'verse2', 'verse2', 'verse2', 'fill'], bass: 'sync', gtr: 'mute', pno: 'arp', pad: .8, vox: [{ n: [...V2, ...V1], w: ['o', 'a', 'e', 'o', 'a'] }] },
+    { ch: ['C', 'F', 'G', 'C', 'Am', 'F', 'Dm', 'G', 'E7'], dr: ['halfC', 'half', 'half', 'half', 'halfC', 'half', 'half', 'half', 'build'], bass: 'hold', gtr: 'ring', pno: 'slow', pad: 1.2, bells: [null, 'E5 C5 D5 G4', null, 'G4 D5 E5 C5', null, 'E5 D5 C5 A4', null, 'D5 D5 E5 G5', null], bv: .8 },
+    { ch: ['Dm', 'Em', 'F', 'G', 'Dm', 'Em', 'F', 'E7', 'E7'], dr: ['hats', 'soft', 'soft', 'verse', 'verse', 'verse', 'verse2', 'verse2', 'build'], bass: 'eighth', gtr: 'mute', pno: 'run', pad: 1.1, vox: [{ n: PRE, v: .95 }] },
+    { ch: [...C8, 'F/G', 'Am/E7'], dr: ['chorusC', 'chorus', 'chorus', 'chorus', 'chorusC', 'chorus', 'chorus', 'chorus', 'half', 'fill'], bass: 'drive', gtr: 'open', pno: 'stab', pad: 1, vox: [{ n: CHO, f: 1.2, v: .95 }, { n: HAR, f: 1.02, v: .75, w: ['o', 'a', 'o', 'u', 'a'] }] },
+    { ch: ['Am', 'Am', 'F', 'G', 'Am', 'Am', 'F', 'E7'], dr: ['blastC', 'blast', 'blast', 'verse2', 'blastC', 'blast', 'blast', 'fill'], bass: 'drive', gtr: 'gallop', pno: 'stab', pv: 1.2, vox: [{ n: ['E5:2 C5:2 D5:2 A4:2 r:8', 'A4:2 D5:2 E5:2 C5:2 r:8', 'C5:2 A4:2 F5:4 E5:2 D5:2 C5:4', 'D5:4 B4:4 G4:4 r:4', 'E5:2 C5:2 D5:2 A4:2 E5:4 r:4', 'A5:2 G5:2 E5:2 C5:2 D5:4 r:4', 'F5:4 E5:2 D5:2 C5:4 A4:4', 'G#4:4 B4:4 E5:6 r:2'], v: .85, w: ['a', 'e', 'a', 'o'] }] },
+    { tr: 2, ch: [...C8, 'E7'], dr: ['blastC', 'chorus', 'chorus', 'chorus', 'blastC', 'chorus', 'chorus', 'blast', 'fill'], bass: 'drive', gtr: 'punk', pno: 'run', pv: 1.2, pad: 1.2, vox: [{ n: CHO, v: 1.15 }, { n: HAR, v: .55, f: 1.02 }] },
+    { ch: ['F/G', 'C'], dr: ['hit', 'hit'], bass: 'hold', gtr: 'ring', pno: 'slow', pad: 1, bells: [null, 'E5 C5 D5 G4'] },
+  ] };
+  const RIFF = ['Em', 'C', 'D', 'B7'], BC = ['C', 'D', 'Bm', 'Em', 'C', 'D', 'G', 'B7'];
+  const BV = ['E4:1 E4:1 G4:2 A4:2 B4:2 r:2 B4:2 A4:2 G4:2', 'G4:3 A4:1 G4:2 E4:2 C4:4 r:4', 'F#4:1 F#4:1 A4:2 B4:2 D5:2 r:2 D5:2 B4:2 A4:2', 'B4:3 A4:1 F#4:2 D#4:2 B4:4 r:4', 'E4:1 E4:1 G4:2 A4:2 B4:2 r:2 E5:2 D5:2 B4:2', 'C5:3 D5:1 C5:2 G4:2 E4:4 r:4', 'D5:2 D5:1 E5:1 F#5:2 A4:2 D5:4 F#5:4', 'F#5:4 D#5:4 B4:6 r:2'];
+  const BCH = ['E5:2 G5:2 F#5:2 G5:2 B5:4 A5:2 G5:2', 'A5:3 G5:1 F#5:2 D5:2 F#5:4 r:4', 'D5:2 F#5:2 E5:2 F#5:2 A5:4 G5:2 F#5:2', 'G5:3 F#5:1 E5:2 B4:2 E5:4 r:4', 'E5:2 G5:2 F#5:2 G5:2 B5:4 C6:2 B5:2', 'A5:3 B5:1 A5:2 F#5:2 D5:4 F#5:2 A5:2', 'B5:4 A5:2 G5:2 D5:4 G5:2 A5:2', 'F#5:4 G5:2 A5:2 B5:6 r:2'];
+  const BCL = ['C5:2 E5:2 D5:2 E5:2 G5:4 E5:2 E5:2', 'F#5:3 E5:1 D5:2 A4:2 D5:4 r:4', 'B4:2 D5:2 B4:2 D5:2 F#5:4 D5:2 D5:2', 'E5:3 D5:1 B4:2 G4:2 B4:4 r:4', 'C5:2 E5:2 D5:2 E5:2 G5:4 G5:2 G5:2', 'F#5:3 G5:1 F#5:2 D5:2 A4:4 D5:2 F#5:2', 'G5:4 D5:2 D5:2 B4:4 D5:2 D5:2', 'D#5:4 D#5:2 F#5:2 F#5:6 r:2'];
+  const MOT = ['G5:4 E5:4 F#5:4 B4:4', 'B4:4 F#5:4 G5:4 E5:4', 'G5:4 F#5:4 E5:4 A4:4', 'B4:4 F#5:4 D#5:4 B4:4'];
+  const boss = { bpm: 180, loop: true, gain: 1.85, sections: [
+    { ch: [...RIFF, ...RIFF], dr: ['blastC', 'verse2', 'verse2', 'verse2'], bass: 'drive', gtr: 'gallop', pno: 'run', pv: 1.1, vox: [{ n: MOT, at: 4, v: .85, w: ['a', 'o', 'e', 'u'] }] },
+    { ch: ['Em', 'C', 'D', 'B7', 'Em', 'C', 'D', 'B7'], dr: ['verse'], bass: 'eighth', gtr: 'mute', pno: 'arp', vox: [{ n: BV }] },
+    { ch: ['Em', 'C', 'D', 'B7', 'Am', 'C', 'D', 'B7'], dr: ['verse2', 'verse2', 'verse2', 'verse2', 'verse2', 'verse2', 'verse2', 'fill'], bass: 'sync', gtr: 'chug', pno: 'stab', vox: [{ n: BV, w: ['e', 'a', 'o', 'a', 'i'] }] },
+    { ch: BC, dr: ['chorusC', 'chorus', 'chorus', 'chorus'], bass: 'drive', gtr: 'open', pno: 'arp', pad: 1, vox: [{ n: BCH, v: 1.1 }] },
+    { ch: BC, dr: ['blastC', 'chorus', 'chorus', 'chorus', 'chorusC', 'chorus', 'chorus', 'fill'], bass: 'drive', gtr: 'punk', pno: 'run', pad: 1, vox: [{ n: BCH, v: 1.05 }, { n: BCL, v: .6, f: 1.02 }] },
+    { ch: ['Em', 'Em', 'C', 'C', 'G', 'D', 'Am', 'B7'], dr: ['halfC', 'half', 'half', 'half', 'half', 'half', 'half', 'build'], bass: 'hold', gtr: 'ring', pno: 'slow', pv: 1.3, pad: 1.3, bells: ['G5 E5 F#5 B4', null, 'B4 F#5 G5 E5', null, 'G5 F#5 E5 B4', null, 'A4 E5 G5 E5', null] },
+    { ch: ['C', 'D', 'Em', 'G', 'C', 'D', 'Em', 'B7'], dr: ['chorusC', 'chorus', 'verse2', 'verse2', 'chorusC', 'chorus', 'blast', 'fill'], bass: 'sync', gtr: 'chug', pno: 'run', pv: 1.2, vox: [{ n: ['G5:2 E5:2 C5:2 E5:2 G5:4 E5:4', 'F#5:2 D5:2 A4:2 D5:2 F#5:4 A5:4', 'B5:3 A5:1 G5:2 E5:2 B4:4 E5:4', 'D5:3 E5:1 G5:2 B5:2 A5:2 G5:2 D5:4', 'G5:2 E5:2 C5:2 E5:2 G5:4 C6:4', 'A5:2 F#5:2 D5:2 F#5:2 A5:4 D5:4', 'E5:2 G5:2 B5:4 A5:2 G5:2 F#5:4', 'F#5:4 A5:4 B5:6 r:2'], v: .95 }] },
+    { ch: [...RIFF, 'Em', 'C', 'B7', 'B7'], dr: ['blastC', 'blast', 'blast', 'blast', 'blastC', 'blast', 'build', 'fill'], bass: 'drive', gtr: 'gallop', pno: 'stab', vox: [{ n: MOT, v: .9, tr: 0 }] },
+  ] };
+  const final = { bpm: 180, loop: true, gain: 1.95, sections: [
+    { tr: 1, ch: BC, dr: ['blastC', 'blast', 'chorus', 'chorus', 'blastC', 'blast', 'chorus', 'fill'], bass: 'drive', gtr: 'punk', pno: 'run', pv: 1.3, pad: 1.2, vox: [{ n: BCH, v: 1.1 }, { n: BCL, v: .6, f: 1.02 }] },
+    { tr: 1, ch: ['Em', 'C', 'D', 'B7', 'Em', 'C', 'Am', 'B7'], dr: ['blastC', 'verse2', 'blast', 'verse2', 'blastC', 'verse2', 'blast', 'build'], bass: 'drive', gtr: 'gallop', pno: 'stab', pv: 1.2, bells: ['G5 E5 F#5 B4', 'G4 F#5 G5 E5', null, null, 'G5 F#5 E5 B4', 'G4 F#5 G5 E5', null, null], vox: [{ n: [...MOT, ...MOT], v: .85 }] },
+    { tr: 1, ch: ['C', 'D', 'G', 'Em', 'C', 'D', 'B7', 'B7'], dr: ['halfC', 'half', 'half', 'half', 'verse', 'verse', 'build', 'build'], bass: 'sync', gtr: 'ring', pno: 'arp', pv: 1.4, pad: 1.4, vox: [{ n: ['G5:6 E5:2 G5:4 C6:4', 'A5:6 F#5:2 D5:4 r:4', 'B5:6 A5:2 G5:4 D5:4', 'E5:6 G5:2 B4:4 r:4', 'G5:4 A5:4 B5:4 C6:4', 'A5:4 B5:4 A5:4 F#5:4', 'F#5:4 D#5:4 F#5:4 A5:4', 'B5:12 r:4'], v: 1 }] },
+    { tr: 3, ch: ['C', 'D', 'Bm', 'Em', 'C', 'D', 'G', 'Am/B7'], dr: ['blastC', 'chorus', 'blast', 'chorus', 'blastC', 'chorus', 'blast', 'fill'], bass: 'drive', gtr: 'punk', pno: 'run', pv: 1.3, pad: 1.2, vox: [{ n: BCH, v: 1.1 }, { n: BCL, v: .65, f: 1.02 }] },
+  ] };
+  const calm = { bpm: 84, loop: true, gain: .8, sections: [
+    { ch: ['FM7', 'G', 'Em7', 'Am7', 'FM7', 'G', 'C', 'C'], pno: 'slow', pv: 1.5, pad: 1.4, bells: ['E5 C5 D5 G4', null, 'G4 D5 E5 C5', null, 'E5 D5 C5 G4', null, 'G4 D5 E5 C5', null], bv: .7 },
+    { ch: ['FM7', 'G', 'Em7', 'Am7', 'Dm7', 'G', 'C', 'E7'], pno: 'slow', pv: 1.5, pad: 1.6, dr: ['hats', 'soft'], vol: .9, vox: [{ n: ['r:4 E5:4 D5:4 C5:4', 'D5:8 B4:4 G4:4', 'r:4 G5:4 E5:4 D5:4', 'C5:10 r:6', 'r:4 F5:4 E5:4 D5:4', 'B4:8 D5:4 G5:4', 'E5:12 r:4', 'r:16'], v: .5, w: ['u', 'o', 'u', 'a'], b: .2 }] },
+  ] };
+  return { render, songs: { calm, stage, boss, final }, SR };
+}
+
+// --- playback: two stems per song (band, singer), locked to the game clock ---
+const AUDIO = { ready: false, tracks: {}, map: {}, cur: null, want: null, t0: 0, nodes: null, last: {}, out: null, level: 1, muffle: 0 };
+function bootAudio() {
+  const take = (name, r) => { AUDIO.tracks[name] = r; AUDIO.map[name] = r.map; if (name === 'final') AUDIO.ready = true; };
+  const order = ['calm', 'stage', 'boss', 'final'];
+  try {
+    const src = 'const S=(' + SYNTH.toString() + ')();for(const n of ' + JSON.stringify(order) + '){const r=S.render(S.songs[n]);postMessage({n,r},[r.L.buffer,r.R.buffer,r.lead.buffer]);}';
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    w.onmessage = e => take(e.data.n, e.data.r);
+    w.onerror = () => slowBoot();
+  } catch (e) { slowBoot(); }
+  function slowBoot() { const S = SYNTH(); let i = 0; const next = () => { if (i < order.length) { const n = order[i++]; if (!AUDIO.tracks[n]) take(n, S.render(S.songs[n])); setTimeout(next, 30); } }; setTimeout(next, 100); }
+}
+if (typeof NODE === 'undefined') bootAudio();
+
+function audioOut() { // built on first use, after a key press has unlocked sound
+  if (!audioCtx) return null;
+  if (AUDIO.out) return AUDIO.out;
+  const c = audioCtx, o = { music: c.createGain(), lead: c.createGain(), filt: c.createBiquadFilter(), fx: c.createGain(), comp: c.createDynamicsCompressor(), send: c.createGain() };
+  o.filt.type = 'lowpass'; o.filt.frequency.value = 16000; o.filt.Q.value = .4; o.music.gain.value = .50; o.lead.gain.value = 1; o.fx.gain.value = .60;
+  o.comp.threshold.value = -9; o.comp.ratio.value = 5; o.comp.attack.value = .004; o.comp.release.value = .16;
+  o.lead.connect(o.filt); o.filt.connect(o.music); o.music.connect(o.comp); o.fx.connect(o.comp); o.comp.connect(c.destination);
+  const d = c.createDelay(.5), f = c.createGain(); d.delayTime.value = .17; f.gain.value = .28; o.send.connect(d); d.connect(f); f.connect(d); d.connect(o.fx);
+  const n = c.createBuffer(1, c.sampleRate, c.sampleRate), nd = n.getChannelData(0), r = new PRNG(11); for (let i = 0; i < nd.length; i++) nd[i] = r.next() * 2 - 1; o.noise = n;
+  return AUDIO.out = o;
+}
+function trackBuffers(name) {
+  const t = AUDIO.tracks[name]; if (!t) return null;
+  if (!t.buf) { const b = audioCtx.createBuffer(2, t.L.length, t.sr); b.copyToChannel(t.L, 0); b.copyToChannel(t.R, 1); const l = audioCtx.createBuffer(1, t.lead.length, t.sr); l.copyToChannel(t.lead, 0); t.buf = [b, l]; t.L = t.R = t.lead = null; }
+  return t.buf;
+}
+function setTrack(name) { AUDIO.want = name; AUDIO.t0 = name === 'final' ? Math.ceil(bossTick / BBAR) * BBAR : 0; if (audioCtx) AUDIO.c0 = audioCtx.currentTime + .05; if (AUDIO.cur !== name) haltMusic(name === 'final' ? .25 : .5); }
+function stopTrack() { AUDIO.want = null; haltMusic(1.6); }
+function haltMusic(fade) { const n = AUDIO.nodes; if (!n || !audioCtx) return; const t = audioCtx.currentTime; n.g.gain.cancelScheduledValues(t); n.g.gain.setValueAtTime(n.g.gain.value, t); n.g.gain.linearRampToValueAtTime(0, t + fade); n.src.forEach(s => s.stop(t + fade + .05)); AUDIO.nodes = null; AUDIO.cur = null; }
+function songTime(name) { return name === 'stage' ? stageTime / 60 : name === 'calm' ? audioCtx.currentTime - (AUDIO.c0 || 0) : (bossTick - AUDIO.t0) / 60; }
+function syncMusic() { // once per frame: start, follow pauses, and correct drift against the game clock
+  if (!audioCtx) return;
+  if (isPaused) { if (audioCtx.state === 'running') audioCtx.suspend(); return; }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  const o = audioOut(), name = AUDIO.want || (scene === 'title' ? AUDIO.want = 'calm' : null); if (!name) return;
+  const b = trackBuffers(name); if (!b) return;
+  let pos = songTime(name); const dur = b[0].duration, loop = name !== 'stage';
+  if (pos < 0 || !loop && pos >= dur) return;
+  if (loop) pos %= dur;
+  if (AUDIO.nodes) {
+    let at = (audioCtx.currentTime - AUDIO.nodes.t) + AUDIO.nodes.pos; if (loop) at %= dur; let d = Math.abs(at - pos); if (loop) d = Math.min(d, dur - d);
+    if (name === 'calm' || d < .09) { AUDIO.nodes.bad = 0; return; } if (++AUDIO.nodes.bad < 12) return; haltMusic(.05);
+  }
+  const g = audioCtx.createGain(), t = audioCtx.currentTime; g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(1, t + .03); g.connect(o.filt);
+  const lg = audioCtx.createGain(); lg.gain.value = AUDIO.level; lg.connect(g);
+  const src = b.map((buf, i) => { const s = audioCtx.createBufferSource(); s.buffer = buf; s.loop = loop; s.connect(i ? lg : g); s.start(t, pos); return s; });
+  AUDIO.nodes = { g, lg, src, t, pos, bad: 0 }; AUDIO.cur = name;
+}
+function setIntensity(n) { AUDIO.level = [.0, .72, .92, 1][n]; const k = AUDIO.nodes; if (k && audioCtx) k.lg.gain.setTargetAtTime(AUDIO.level, audioCtx.currentTime, .25); }
+function setPenMusic(on) { if (AUDIO.out && audioCtx) { const g = AUDIO.out.music.gain, t = audioCtx.currentTime; g.setTargetAtTime(on ? .40 : .50, t, .08); } }
+function chordNow() { // the chord under the current bar, so effects are always in key
+  const m = AUDIO.map[AUDIO.cur], n = AUDIO.nodes; if (!m || !n || !audioCtx) return { r: 0, iv: [0, 4, 7] };
+  let p = audioCtx.currentTime - n.t + n.pos; const last = m[m.length - 1][0]; if (AUDIO.cur !== 'stage') p %= AUDIO.tracks[AUDIO.cur].dur; let lo = 0; for (let i = 0; i < m.length && m[i][0] <= p + .02; i++) lo = i; return { r: m[lo][1], iv: m[lo][2] };
+}
+const chordTone = (i, base = 72) => { const c = chordNow(), k = i % c.iv.length; let r = base + c.r; if (c.r > 6) r -= 12; return r + c.iv[k] + 12 * floor(i / c.iv.length); };
+
+function sfx(name, o = {}) {
+  if (!audioCtx || audioCtx.state !== 'running') return;
+  const A = audioOut(), t = audioCtx.currentTime, gap = { shot: .07, hit: .06, graze: .05, split: .1, star: .04, throw: .07, squash: .06, pop: .05, tick: .05, kill: .03, spin: .1 }[name] || .02;
+  if (t - (AUDIO.last[name] || -1) < gap) return; AUDIO.last[name] = t;
+  const hzOf = m => 440 * Math.pow(2, (m - 69) / 12);
+  const tone = (f, d, v, type = 'sine', at = 0, slide = 1, echo = 0, atk = .004) => { const s = audioCtx.createOscillator(), g = audioCtx.createGain(); s.type = type; s.frequency.setValueAtTime(f, t + at); if (slide !== 1) s.frequency.exponentialRampToValueAtTime(max(20, f * slide), t + at + d); g.gain.setValueAtTime(0, t + at); g.gain.linearRampToValueAtTime(v, t + at + atk); g.gain.exponentialRampToValueAtTime(.0004, t + at + d); s.connect(g); g.connect(A.fx); if (echo) { const e = audioCtx.createGain(); e.gain.value = echo; g.connect(e); e.connect(A.send); } s.start(t + at); s.stop(t + at + d + .02); };
+  const noise = (d, v, f0, f1 = f0, q = 1, at = 0, type = 'bandpass', atk = .003) => { const s = audioCtx.createBufferSource(), g = audioCtx.createGain(), b = audioCtx.createBiquadFilter(); s.buffer = A.noise; s.loop = true; b.type = type; b.Q.value = q; b.frequency.setValueAtTime(f0, t + at); b.frequency.exponentialRampToValueAtTime(f1, t + at + d); g.gain.setValueAtTime(0, t + at); g.gain.linearRampToValueAtTime(v, t + at + atk); g.gain.exponentialRampToValueAtTime(.0004, t + at + d); s.connect(b); b.connect(g); g.connect(A.fx); s.start(t + at, (AUDIO.last.k = ((AUDIO.last.k || 0) * 1.7 + .13) % .9)); s.stop(t + at + d + .02); };
+  const bellTone = (m, v, d = 1.4, at = 0) => { const f = hzOf(m); tone(f, d, v, 'sine', at, 1, .3); tone(f * 2.76, d * .4, v * .3, 'sine', at); tone(f * 2, d * .6, v * .35, 'sine', at); };
+  switch (name) {
+    case 'shot': noise(.03, .035, 5200, 3600, 1.2); break;
+    case 'hit': noise(.035, .07, 1500, 900, 2); break;
+    case 'graze': noise(.03, .10, 7500, 9000, 6); break;
+    case 'star': tone(hzOf(chordTone(3 + stars % 4)), .16, .07, 'triangle', 0, 1, .2); break;
+    case 'kill': noise(.16, .22, 2400, 500, .8); tone(hzOf(chordTone(min(11, floor(o.chain || 0) % 12), 60)), .26, .13, 'triangle', 0, 1, .3); break;
+    case 'miss': noise(.5, .5, 2600, 160, .6); tone(230, .55, .34, 'sawtooth', 0, .22); [0, .05, .11].forEach(d => noise(.06, .3, 3800, 1800, 2, d)); if (AUDIO.out) { const f = A.filt.frequency; f.cancelScheduledValues(t); f.setValueAtTime(420, t); f.setValueAtTime(420, t + .35); f.exponentialRampToValueAtTime(16000, t + 1.5); } break;
+    case 'extend': [0, 1, 2, 3, 4].forEach(i => tone(hzOf(chordTone(i, 72)), .3, .13, 'triangle', i * .07, 1, .4)); break;
+    case 'ready': [0, 2, 4].forEach((i, q) => tone(hzOf(chordTone(i, 72)), .22, .10, 'square', q * .06, 1, .3)); break;
+    case 'pen': noise(.5, .3, 600, 6000, .7); [0, 1, 2, 3, 4, 5].forEach(i => tone(hzOf(chordTone(i, 60)), .32, .12, 'sawtooth', i * .035, 1, .3)); break;
+    case 'arp': tone(hzOf(chordTone([0, 2, 1, 3, 2, 4, 3, 5][(o.n || 0) % 8], 72)), .12, .055, 'square', 0, 1, .25); break;
+    case 'penend': tone(hzOf(chordTone(2)), .3, .1, 'triangle', 0, .5); break;
+    case 'tick': tone(1250, .05, .09, 'square'); break;
+    case 'chime': [76, 72, 74, 67].forEach((m, i) => bellTone(m, .16, 1.3, i * .4)); break;
+    case 'bell': bellTone([76, 72, 74, 67][(o.n || 0) % 4], .22, 1.1); break;
+    case 'strike': bellTone([76, 72, 74, 67][(o.n || 0) % 4] - 12, .2, .8); noise(.24, .34, 900, 3400, .5); break;
+    case 'throw': noise(.12, .10, 900, 2600, 1.4); break;
+    case 'scratch': for (let i = 0; i < 4; i++) noise(.06, .11, 3200 + i * 350, 4300, 4, i * .055); break;
+    case 'plot': for (let i = 0; i < 14; i++) noise(.07, .07, 2600 + 900 * sin(i), 4200, 5, i * .09); break;
+    case 'erase': for (let i = 0; i < 3; i++) noise(.24, .30, i % 2 ? 2600 : 900, i % 2 ? 900 : 2600, .6, i * .27, 'bandpass', .06); break;
+    case 'pop': noise(.09, .2, 1700, 500, 1); tone(420, .1, .13, 'sine', 0, .4); break;
+    case 'split': tone(hzOf(chordTone(3)), .06, .05, 'square'); break;
+    case 'seal': noise(.14, .3, 420, 160, 1); tone(120, .2, .3, 'square', 0, .6); break;
+    case 'correct': bellTone(88, .16, .6); bellTone(84, .18, 1.1, .16); break;
+    case 'roll': noise(.5, .12, 300, 700, 1.5, 0, 'bandpass', .1); break;
+    case 'sing': [0, 2, 4].forEach((i, q) => tone(hzOf(chordTone(i, 72)), .2, .07, 'triangle', q * .08, 1.01, .4)); break;
+    case 'tear': for (let i = 0; i < 5; i++) noise(.05, .2, 2200 + i * 500, 3800, 1.4, i * .022); break;
+    case 'chord': [0, 1, 2].forEach(i => tone(hzOf(chordTone(i + (o.n || 0) % 2, 60)), .3, .05, 'triangle', i * .012, 1, .2)); break;
+    case 'bloom': [0, 1, 2, 3, 4, 5].forEach(i => tone(hzOf(chordTone(i, 60)), .5, .06, 'triangle', i * .05, 1, .4)); break;
+    case 'waltz': tone(hzOf(chordTone(o.n ? 2 : 0, o.n ? 60 : 48)), .4, .14, 'triangle', 0, 1, .2); break;
+    case 'scatter': noise(.8, .12, 5000, 900, .8, 0, 'bandpass', .1); break;
+    case 'squash': noise(.16, .26, 900, 260, 1.1); tone(210, .14, .16, 'sine', 0, .4); break;
+    case 'roller': noise(1.5, .34, 90, 190, 1.2, 0, 'bandpass', .25); tone(47, 1.5, .28, 'sawtooth', 0, 1.35, 0, .2); break;
+    case 'spin': noise(.09, .06, 2000, 3600, 3); break;
+    case 'spell': noise(.9, .3, 260, 5200, .6, 0, 'bandpass', .3); (AUDIO.want === 'final' ? [80, 77, 79, 72] : [79, 76, 78, 71]).forEach((m, i) => bellTone(m, .10, .9, .1 + i * .11));   // the chime again, in the boss song's key
+      break;
+    case 'break': noise(.7, .42, 5200, 300, .5); for (let i = 0; i < 7; i++) tone(1900 + i * 420, .12, .05, 'triangle', i * .03, .7, .3); tone(90, .5, .4, 'sine', 0, .4); break;
+  }
+}
+
+// ============================================================================
+//  RENDER. Nothing in here changes game state.
+// ============================================================================
+const IMG = {};
+for (const [k, f] of Object.entries({ spr: 'sprites.png', font: 'font.png', len: 'len.webp', rin: 'rin.webp', board: 'board.webp', scrawl: 'scrawl.webp', light: 'light.webp', bg_exam: 'bg_exam.webp', bg_rose: 'bg_rose.webp', bg_road: 'bg_road.webp' })) {
+  IMG[k] = new Image(); IMG[k].src = 'assets/' + f;
+}
+const ready = k => IMG[k].complete && IMG[k].naturalWidth > 0;
+const CREAM = '#fbf5df', GOLD = '#ffe07a', RED = '#ff7f78', SKY = '#a9e4fb';
+
+function spr(name, x, y, rot = 0, sc = 1, al = 1, sy) {
+  const f = FR[name]; if (!f || al <= 0 || !ready('spr')) return;
+  ctx.globalAlpha = al;
+  if (!rot && sc === 1 && sy === undefined) { ctx.drawImage(IMG.spr, f[0], f[1], f[2], f[3], x - f[2] / 2, y - f[3] / 2, f[2], f[3]); }
+  else { ctx.save(); ctx.translate(x, y); if (rot) ctx.rotate(rot); ctx.scale(sc, sy === undefined ? sc : sy); ctx.drawImage(IMG.spr, f[0], f[1], f[2], f[3], -f[2] / 2, -f[3] / 2, f[2], f[3]); ctx.restore(); }
+  ctx.globalAlpha = 1;
+}
+const inks = {};
+function ink(col) {
+  if (inks[col] || !ready('font')) return inks[col];
+  const c = document.createElement('canvas'); c.width = IMG.font.naturalWidth; c.height = IMG.font.naturalHeight;
+  const g = c.getContext('2d'); g.drawImage(IMG.font, 0, 0); g.globalCompositeOperation = 'source-in'; g.fillStyle = col; g.fillRect(0, 0, c.width, c.height);
+  return inks[col] = c;
+}
+const textW = (s, h) => { let w = 0; for (const c of s) w += (FONT[h][c] || FONT[h][' '])[3]; return w; };
+function text(s, x, y, h, col = CREAM, align = 0, al = 1, shadow = true) {
+  s = String(s); if (al <= 0) return;
+  x -= textW(s, h) * align;
+  for (const pass of shadow ? [0, 1] : [1]) {
+    const img = ink(pass ? col : '#07110e'); if (!img) return;
+    ctx.globalAlpha = al * (pass ? 1 : .85);
+    let cx = x + (pass ? 0 : 1.4);
+    for (const c of s) { const g = FONT[h][c] || FONT[h][' ']; if (c !== ' ') ctx.drawImage(img, g[0], g[1], g[2], h * 1.45 + 8 | 0, cx - 4, y - 4 + (pass ? 0 : 1.4), g[2], h * 1.45 + 8 | 0); cx += g[3]; }
+  }
+  ctx.globalAlpha = 1;
+}
+function chalkLine(pts, col, w, al, dash) {
+  if (pts.length < 2 || al <= 0) return;
+  ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.setLineDash(dash || []);
+  for (const [o, a, ww] of [[0, al, w], [.9, al * .45, w * .6]]) { ctx.globalAlpha = a; ctx.strokeStyle = col; ctx.lineWidth = ww; ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x + o, y - o) : ctx.moveTo(x + o, y - o)); ctx.stroke(); }
+  ctx.restore();
+}
+function chalkRing(x, y, r, col, w, al, dash, off = 0) { ctx.save(); ctx.globalAlpha = al; ctx.strokeStyle = col; ctx.lineWidth = w; if (dash) { ctx.setLineDash(dash); ctx.lineDashOffset = off; } ctx.beginPath(); ctx.arc(x, y, max(.1, r), 0, TAU); ctx.stroke(); ctx.restore(); }
+
+// --- backgrounds ---
+let bgMix = { exam: 0, rose: 0, road: 0 };
+function renderBoard() {
+  const t = scene === 'title' ? menuTick * .3 : currentTick;
+  if (ready('board')) { const y = (t * .35) % 960; ctx.drawImage(IMG.board, 0, y); ctx.drawImage(IMG.board, 0, y - 960); }
+  const spell = boss.active && ATTACKS[boss.phase].bg;
+  for (const k of ['exam', 'rose', 'road']) bgMix[k] += ((spell === 'bg_' + k ? 1 : 0) - bgMix[k]) * .05;
+  const quiet = 1 - max(bgMix.exam, bgMix.rose, bgMix.road);
+  if (ready('scrawl') && quiet > .02) { const y = (t * .8) % 1280; ctx.globalAlpha = .75 * quiet; ctx.drawImage(IMG.scrawl, 0, y); ctx.drawImage(IMG.scrawl, 0, y - 1280); }
+  if (bgMix.road > .02 && ready('bg_road')) { const y = (t * (boss.ride ? 5 : 3)) % 640; ctx.globalAlpha = bgMix.road; ctx.drawImage(IMG.bg_road, 0, y); ctx.drawImage(IMG.bg_road, 0, y - 640); }
+  if (bgMix.exam > .02 && ready('bg_exam')) { const y = (t * .9) % 640; ctx.globalAlpha = bgMix.exam * .75; ctx.drawImage(IMG.bg_exam, 0, y); ctx.drawImage(IMG.bg_exam, 0, y - 640); }
+  if (bgMix.rose > .02 && ready('bg_rose')) { ctx.save(); ctx.globalAlpha = bgMix.rose * .9; ctx.translate(RX, RY); ctx.rotate(t * .0012); ctx.drawImage(IMG.bg_rose, -300, -300); ctx.restore(); }
+  if (ready('light')) { // the sun gets lower as the day goes on
+    const day = scene === 'title' ? .8 : clamp(stageTime / STAGE_END, 0, 1);
+    ctx.globalAlpha = (.16 + .26 * day) * (1 - .6 * bgMix.road); ctx.globalCompositeOperation = 'lighter'; ctx.drawImage(IMG.light, 0, -30 + day * 60); ctx.globalCompositeOperation = 'source-over';
+  }
+  ctx.globalAlpha = 1;
+}
+
+// --- effects drawn beneath everything that can hurt you ---
+function renderFx(f) {
+  const u = f.t / f.life;
+  switch (f.k) {
+    case 'puff': spr('puff' + min(2, u * 3 | 0), f.x, f.y, f.x, f.s * (.6 + u * .7), .7 * (1 - u)); break;
+    case 'spark': chalkLine([[f.x, f.y], [f.x - f.vx * 2, f.y - f.vy * 2]], CREAM, 1.6, 1 - u); break;
+    case 'burst': chalkRing(f.x, f.y, 8 + 60 * smooth(u), CREAM, 5 * (1 - u) + .5, .8 * (1 - u), [9, 6]); break;
+    case 'flower': spr('hanamaru', f.x, f.y, (1 - smooth(u * 2)) * -.8, .5 + .4 * smooth(u * 2.5), 1 - max(0, u - .6) * 2.5); break;
+    case 'splat': spr('puff1', f.x, f.y, 1, 1.5, .35 * (1 - u)); break;
+    case 'guide': { const n = max(2, ceilN(f.pts.length * f.t / f.grow, f.pts.length)); const al = .85 * (f.t > f.life - 12 ? (f.life - f.t) / 12 : 1);
+      if (f.pts.length === 2) { const [a, b] = f.pts, k = min(1, f.t / f.grow); chalkLine([a, [lerp(a[0], b[0], k), lerp(a[1], b[1], k)]], f.col, f.w, al, [8, 7]); } else chalkLine(f.pts.slice(0, n), f.col, f.w, al, f.dots ? [2, 9] : [8, 7]); break; }
+    case 'lane': { const a = min(1, f.t / 6), first = 1 - smooth((f.t - 18) / 12), n = +f.label; if (first > 0) for (let y = 128; y < 660; y += 96) spr('lane', f.x, y, 0, 1.1, .5 * a * first);
+      const near = f.life - f.t < 16; spr('dot' + (near ? 0 : 1), f.x, 176 + n * 84, 0, near ? 4.4 : 3.6, .30 * a); text(f.label, f.x, 161 + n * 84, 30, near ? RED : GOLD, .5, .85 * a); break; }
+    case 'corridor': { const pts = []; for (let y = 90; y < 660; y += 9) if (W.t - (y + 20) / 3.2 > 0) pts.push([corridorAt(W.t, y), y]); chalkLine(pts, GOLD, 3, .8 * (1 - smooth((f.t - 200) / 60)), [9, 8]); break; }
+    case 'track': { const a = min(1, f.t / 10) * (f.t > f.life - 20 ? (f.life - f.t) / 20 : 1), h = f.w / 2, m = (f.t * 5) % 60; ctx.save(); ctx.globalAlpha = .13 * a; ctx.fillStyle = '#ff8a3c';
+      if (f.side) { ctx.fillRect(0, f.y - h, 480, f.w); ctx.restore(); for (const s of [-1, 1]) chalkLine([[0, f.y + s * h], [480, f.y + s * h]], '#ffb067', 2.5, .8 * a, [14, 8]); for (let x = -60; x < 540; x += 60) { const cx = x + m * f.side; chalkLine([[cx - 10 * f.side, f.y - 16], [cx + 8 * f.side, f.y], [cx - 10 * f.side, f.y + 16]], '#ffb067', 4, .55 * a); } }
+      else { ctx.fillRect(f.x - h, 0, f.w, 640); ctx.restore(); for (const s of [-1, 1]) chalkLine([[f.x + s * h, 0], [f.x + s * h, 640]], '#ffb067', 2.5, .8 * a, [14, 8]); for (let y = -60; y < 700; y += 60) chalkLine([[f.x - 18, y + m - 10], [f.x, y + m + 8], [f.x + 18, y + m - 10]], '#ffb067', 4, .55 * a); } break; }
+    case 'period': { const a = min(1, f.t / 12, (f.life - f.t) / 18), n = min(f.name.length, f.t / 1.6 | 0); text('Period ' + f.n, 240, 196, 13, SKY, .5, a); text(f.name.slice(0, n), 240, 220, 30, CREAM, .5, a); text(f.sub, 240, 264, 13, GOLD, .5, a * smooth((f.t - 24) / 12)); break; }
+  }
+}
+const ceilN = (v, m) => min(m, Math.ceil(v));
+
+function renderEntity(e) {
+  if (e.kind === 'hub') return;
+  if (e.kind === 'strike') {
+    const f = FR.beam, on = e.t > 4 && e.t < 17, w = on ? 94 : e.t <= 4 ? 10 + e.t * 6 : 94 * (1 - (e.t - 17) / 10);
+    if (ready('spr')) { ctx.globalAlpha = on ? .96 : .6; ctx.drawImage(IMG.spr, f[0], f[1] + 2, f[2], f[3] - 4, e.x - w / 2, 78, w, 570); ctx.globalAlpha = 1; } return;
+  }
+  if (e.kind === 'wall') {
+    const d = e.def, a = min(1, e.t / 20) * clamp((680 - e.y) / 40, 0, 1), y = e.y; text(d.q.slice(0, e.t / 1.5 | 0), 240, y + 22, 18, CREAM, .5, a);
+    DOORS.forEach((x, i) => { text(d.a[i], x, y - 10, 18, e.sealed && i !== d.r ? RED : GOLD, .5, a * smooth((e.t - 20) / 10)); if (e.sealed) spr(i === d.r ? 'markO' : 'markX', x, y, 0, 1, a * min(1, (e.t - e.sealed) / 10) * (i === d.r ? 1 : .8)); }); return;
+  }
+  if (e.kind === 'rollerF' || e.kind === 'rollerS') {
+    const j = e.y > -100 ? sin(e.t * 1.7) * 1.2 : 0;
+    if (e.kind === 'rollerF') spr('rollerF', e.x, e.y + j); else { const f = FR.rollerS; ctx.save(); ctx.translate(e.x, e.y + j - 8); ctx.scale(e.dir, 1); if (ready('spr')) ctx.drawImage(IMG.spr, f[0], f[1], f[2], f[3], -f[2] / 2, -f[3] / 2, f[2], f[3]); ctx.restore(); } return;
+  }
+  let name = e.kind;
+  if (name === 'miku' || name === 'gumi') name += e.cast ? 2 : (e.t >> 4) & 1;
+  if (name === 'compass') {
+    const hub = { x: e.x, y: e.y + 62 }, px = hub.x + cos(e.pen || 0) * (e.R || 72), py = hub.y + sin(e.pen || 0) * (e.R || 72), hx = lerp(hub.x, px, .35), hy = e.y - 6;
+    for (const [l, tx, ty] of [['leg0', hub.x, hub.y], ['leg1', px, py]]) { const a = atan2(ty - hy, tx - hx), L = hypot(tx - hx, ty - hy); spr(l, (hx + tx) / 2, (hy + ty) / 2, a - DOWN, 1, 1, L / 94); }
+    spr('hinge', hx, hy); if (e.flash) { ctx.globalCompositeOperation = 'lighter'; spr('hinge', hx, hy, 0, 1, .5); ctx.globalCompositeOperation = 'source-over'; } e.hx = hx;
+  } else {
+    if (name === 'bell') { const f = FR.bell; if (ready('spr')) { ctx.save(); ctx.translate(e.x, e.y - 24); ctx.rotate(e.rot); ctx.drawImage(IMG.spr, f[0], f[1], f[2], f[3], -f[2] / 2, -4, f[2], f[3]); ctx.restore(); } }
+    else spr(name, e.x, e.y, e.rot);
+    if (e.flash) { ctx.globalCompositeOperation = 'lighter'; spr(name, e.x, e.y, e.rot, 1, .45); ctx.globalCompositeOperation = 'source-over'; }
+  }
+  if (e.max >= 300 && !e.leave) { const w = 40, y = e.y - (e.hh || e.r) - 11; chalkLine([[e.x - w / 2, y], [e.x + w / 2, y]], '#0b1613', 4, .7); chalkLine([[e.x - w / 2, y], [e.x - w / 2 + w * max(.02, e.hp / e.max), y]], RED, 2.4, 1); }
+}
+
+function renderBoss() {
+  if (boss.y < -70) return;
+  const b = boss, t = currentTick;
+  if (b.active) { chalkRing(b.x, b.y, 62 + 3 * sin(t * .06), '#ffc58a', 1.6, .55, [16, 9], t * .7); chalkRing(b.x, b.y, 70, SKY, 1.2, .4, [4, 12], -t * .9); }
+  if (b.ride) spr('rollerF', b.x, b.y + 46 + sin(t * 1.7) * 1.2, 0, .92);
+  const fr = b.down ? 4 : b.castT > 0 ? 2 + ((t >> 3) & 1) : (t >> 4) & 1, bob = b.ride ? sin(t * 1.7) : 3 * sin(t * .06);
+  spr('rin' + fr, b.x, b.y + bob - (b.ride ? 14 : 0), b.down ? sin(t * .3) * .08 : 0, 1, b.down ? clamp(1.6 - b.down / 100, .0, 1) : 1);
+  if (b.flash) { ctx.globalCompositeOperation = 'lighter'; spr('rin' + fr, b.x, b.y + bob - (b.ride ? 14 : 0), 0, 1, .35); ctx.globalCompositeOperation = 'source-over'; }
+}
+
+const SPINNY = { orb: 0, dot: 0, n: 0, note: 0, block: 0, x: 1, plus: 1 };
+function renderBullet(b) {
+  let al = 1, sc = 1;
+  if (b.fade) { al = 1 - b.fade / 14; } else if (b.delay > 0) { al = .32; sc = 1.35 - .35 * (1 - min(1, b.delay / 24)); }
+  const rot = b.f === 'tangerine' ? b.rot : FACING[b.f] ? b.rot : b.f === 'x' || b.f === 'plus' ? b.t * .06 : 0;
+  let x = b.x, y = b.y; if (b.f === 'slice') { x -= cos(rot) * 3.5; y -= sin(rot) * 3.5; } else if (b.f === 'note') { x += 3; y -= 5; }   // sit the drawing on its hit circle
+  spr(b.spr, x, y, rot, sc, al);
+}
+function renderPlayer() {
+  const p = player, blink = p.invuln > 0 && !p.ouch && (p.invuln >> 2) & 1;
+  const f = p.ouch > 0 ? 4 : p.lean < -.35 ? 2 : p.lean > .35 ? 3 : (currentTick >> 4) & 1;
+  if (penT > 0) { const warn = penT < 90 && (penT >> 3) & 1; chalkRing(p.x, p.y - 4, 34 + 2 * sin(currentTick * .3), warn ? CREAM : '#ff4a4f', 3, .8, [10, 6], currentTick * 2); }
+  if (!blink) { const ox = lerp(13, 27, p.opt), oy = lerp(-6, 6, p.opt); for (const s of [-1, 1]) spr('option', p.x + s * ox, p.y - 6 + oy + sin(currentTick * .12 + s), s * .25 * p.opt, .8, .9); spr('len' + f, p.x, p.y - 6, 0, .82); }
+}
+function renderHitbox() { // always on top, exactly the size that collides
+  const p = player, foc = keys['shift'];
+  ctx.fillStyle = '#0a1512'; ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 2.8, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#ff2f45'; ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 1.5, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill();
+  if (foc) for (let i = 0; i < 4; i++) { const a = currentTick * .06 + i * DOWN; chalkLine([[p.x + cos(a) * 10, p.y + sin(a) * 10], [p.x + cos(a) * 15, p.y + sin(a) * 15]], CREAM, 2, .9); }
+}
+
+function renderHud() {
+  const inBoss = boss.active || boss.phase && !boss.down, top = player.y < 120 ? .35 : 1, bl = player.y > 560 && player.x < 170 ? .35 : 1, br = player.y > 560 && player.x > 360 ? .35 : 1;
+  let y = 8;
+  if (boss.active) {
+    const A = ATTACKS[boss.phase], w = 370, r = boss.maxHp ? boss.hp / boss.maxHp : 0, left = Math.ceil(max(0, A.time - boss.timer) / 60);
+    chalkLine([[14, 12], [14 + w, 12]], '#0b1613', 9, .75 * top); chalkLine([[14, 12], [14 + w, 12]], '#6d7f79', 1.4, .8 * top); if (r > 0) chalkLine([[14, 12], [14 + w * r, 12]], A.spell ? '#ff8a5c' : GOLD, 5.5, top);
+    text(String(left).padStart(2, '0'), 466, 6, 18, left <= 5 ? RED : CREAM, 1, top);
+    ATTACKS.forEach((a, i) => spr(a.spell ? 'stamp' : 'dot5', 20 + i * 17, 27, 0, a.spell ? .5 : .8, top * (i < boss.phase ? .25 : i === boss.phase ? 1 : .7)));
+    text(currentAttackName, 466, 30, 10, A.spell ? '#ffb48a' : CREAM, 1, top); y = 40;
+    spr('stamp', clamp(boss.x, 14, 466), 632, 0, .55, .7);
+  } else text(currentAttackName, 466, 28, 10, SKY, 1, top);
+  text(String(score).padStart(7, '0'), 14, y, 13, CREAM, 0, top);
+  if (chain >= 1) { const m = mult().toFixed(1), k = chainT / 120; text('x' + m, 14, y + 20, 13, GOLD, 0, top); chalkLine([[52, y + 27], [52 + 46 * k, y + 27]], GOLD, 2.5, top * .9); }
+  const ly = boss.active ? 54 : 14; for (let i = 0; i < player.lives; i++) spr('option', 458 - i * 20, ly, 0, .95, top);
+  // red pen gauge
+  const full = gauge >= 100, on = penT > 0, v = on ? penT / 300 : gauge / 100, blink = full && (currentTick >> 3) & 1;
+  text(on ? 'RED PEN!' : full ? 'RED PEN: X' : 'Red Pen', 14, 606, 10, full || on ? (blink ? CREAM : RED) : '#d8d3c0', 0, bl);
+  chalkLine([[16, 627], [126, 627]], '#0b1613', 8, .75 * bl); if (v > 0) chalkLine([[16, 627], [16 + 110 * v, 627]], on || full ? '#ff4a4f' : '#ff9d97', 4.5, bl);
+  spr('star', 410, 622, 0, .8, br); text(stars + '/' + nextExtend, 466, 617, 10, GOLD, 1, br);
+}
+
+function renderCutin() {
+  if (!cutin || cutin.t < 0) return; const t = cutin.t, a = min(1, t / 10, (110 - t) / 16), x = lerp(500, 232, smooth(t / 18)) - t * .25;
+  ctx.globalAlpha = .55 * a; ctx.fillStyle = '#0b1512'; ctx.save(); ctx.translate(240, 300); ctx.rotate(-.10); ctx.fillRect(-300, -70, 600, 140); ctx.restore(); ctx.globalAlpha = 1;
+  if (ready('rin')) { ctx.save(); ctx.beginPath(); ctx.moveTo(-60, 262); ctx.lineTo(540, 202); ctx.lineTo(540, 338); ctx.lineTo(-60, 398); ctx.clip(); ctx.globalAlpha = a; ctx.drawImage(IMG.rin, 270, 0, 270, 330, x, 170, 270 * 1.05, 330 * 1.05); ctx.restore(); }
+  for (const o of [-68, 70]) chalkLine([[-10, 330 + o], [490, 280 + o]], '#ff8a5c', 3, a);
+  const parts = cutin.name.split('"'); text(parts[0].trim(), 20, 296, 13, '#ffb48a', 0, a); const n = max(0, (t - 8) / 1.2 | 0), q = parts[1].split(' '), mid = Math.ceil(q.length / 2), l1 = q.slice(0, mid).join(' '), l2 = q.slice(mid).join(' ');
+  text(l1.slice(0, n), 20, 318, 18, CREAM, 0, a); text(l2.slice(0, max(0, n - l1.length)), 20, 344, 18, CREAM, 0, a);
+}
+
+function panel(x, y, w, h, al = .8) { ctx.globalAlpha = al; ctx.fillStyle = '#0c1a16'; ctx.beginPath(); ctx.roundRect(x, y, w, h, 10); ctx.fill(); ctx.globalAlpha = 1; const r = 8; chalkLine([[x + r, y], [x + w - r, y], [x + w, y + r], [x + w, y + h - r], [x + w - r, y + h], [x + r, y + h], [x, y + h - r], [x, y + r], [x + r, y]], CREAM, 2, .8); }
+function wrapLines(s, h, w) { const out = []; let cur = ''; for (const word of s.split(' ')) { const t = cur ? cur + ' ' + word : word; if (textW(t, h) > w && cur) { out.push(cur); cur = word; } else cur = t; } out.push(cur); return out; }
+function renderDialogue() {
+  const d = dialogueState, [who, face, line] = d.lines[d.lineIndex], other = who === 'len' ? 'rin' : 'len';
+  const last = w => { for (let i = d.lineIndex; i >= 0; i--) if (d.lines[i][0] === w) return d.lines[i][1]; return 0; };
+  ctx.fillStyle = 'rgba(8,18,15,.35)'; ctx.fillRect(0, 0, 480, 640);
+  const put = (w, f, on) => { if (!ready(w)) return; const pop = on ? 6 * (1 - smooth(d.timer / 8)) : 0, x = w === 'len' ? -22 : 232; ctx.globalAlpha = on ? 1 : .42; ctx.drawImage(IMG[w], f * 270, 0, 270, 330, x, (on ? 158 : 170) + pop, 270, 330); ctx.globalAlpha = 1; };
+  put(other, last(other), false); put(who, face, true);
+  panel(14, 480, 452, 138, .93); panel(who === 'len' ? 26 : 344, 464, 110, 28, .95);
+  text(who === 'len' ? 'Len' : 'Rin', who === 'len' ? 81 : 399, 471, 13, who === 'len' ? GOLD : '#ffb48a', .5);
+  let n = floor(d.timer / 1.15); wrapLines(line, 13, 418).forEach((l, i) => { text(l.slice(0, max(0, n)), 32, 506 + i * 25, 13); n -= l.length + 1; });
+  if (d.timer > lineTicks(d.lines[d.lineIndex])) text('Z', 448, 592 + 2 * sin(d.timer * .15), 13, GOLD, .5);
+  text((d.lineIndex + 1) + '/' + d.lines.length, 32, 597, 10, '#a9b8b0');
+}
+
+const SECTION_NAMES = () => [...WAVES.map((v, i) => i ? 'Period ' + (i + 1) + ': ' + v.name : 'Start of the day'), ...ATTACKS.map((a, i) => 'Boss ' + (i + 1) + ': ' + a.name.replace(/"/g, '').replace(/^(Exam|Graph|Roller) Sign /, ''))];
+function renderTitle() {
+  if (ready('len') && ready('rin')) { ctx.globalAlpha = 1; ctx.drawImage(IMG.len, 0, 0, 270, 330, -26, 214, 270, 330); ctx.drawImage(IMG.rin, 0, 0, 270, 330, 236, 200, 270, 330); }
+  spr('logo', 240, 108 + 2 * sin(menuTick * .03)); panel(24, 452, 432, 172, .86);
+  const nm = SECTION_NAMES()[menuSection]; text('<', 44, 468, 18, GOLD); text('>', 436, 468, 18, GOLD, 1); text(nm, 240, 470, 13, CREAM, .5);
+  text('Press Z to start', 240, 497, 18, (menuTick >> 5) & 1 ? GOLD : CREAM, .5);
+  text('Move: Arrows / WASD     Shoot: hold Z / Space', 240, 532, 10, '#dcd8c6', .5); text('Shift: move slowly     P: pause     X: Red Pen (when full)', 240, 551, 10, '#dcd8c6', .5);
+  text('Only the white dot on Len can be hit. Graze bullets to fill the Red Pen.', 240, 574, 10, SKY, .5);
+  text(AUDIO.ready ? 'Left / Right: practise any section' : 'Left / Right: practise any section   (band is tuning up...)', 240, 597, 10, '#a9b8b0', .5);
+}
+function renderEnd() {
+  const a = min(1, menuTick / 24), won = scene === 'clear'; ctx.fillStyle = `rgba(8,18,15,${.62 * a})`; ctx.fillRect(0, 0, 480, 640);
+  if (won) {
+    spr('hanamaru', 240, 158, -.12, 1.15 + .6 * (1 - smooth(menuTick / 16)), a); text('STAGE CLEARED', 240, 262, 30, CREAM, .5, a); spr('desks', 240, 560, 0, 1, a);
+    [['Score', String(score)], ['Grazes', String(grazes)], ['Stars', String(stars)], ['Times hit', String(deaths)], ['Retries', String(continues)]].forEach(([k, v], i) => { text(k, 130, 316 + i * 24, 13, SKY, 0, a); text(v, 350, 316 + i * 24, 13, CREAM, 1, a); });
+    text('Refresh the page (F5) to play again', 240, 452, 13, GOLD, .5, a); text('or press R to restart, Z for the title', 240, 474, 10, CREAM, .5, a);
+  } else {
+    text('GAME OVER', 240, 170, 30, RED, .5, a); const x0 = 60, w = 360, k = smooth(menuTick / 50) * W.at;
+    text(SECTION_NAMES()[section], 240, 218, 13, CREAM, .5, a);
+    chalkLine([[x0, 290], [x0 + w, 290]], '#0b1613', 16, .9 * a); chalkLine([[x0, 290], [x0 + w, 290]], '#6d7f79', 2, a); chalkLine([[x0, 290], [x0 + w * k, 290]], RED, 11, a);
+    chalkLine([[x0 + w * .5, 280], [x0 + w * .5, 300]], CREAM, 2, a); text('Rin', x0 + w * .5, 306, 10, '#dcd8c6', .5, a); text('Goal', x0 + w, 306, 10, GOLD, .5, a); chalkLine([[x0 + w, 276], [x0 + w, 302]], GOLD, 3, a);
+    text('You: ' + Math.round(W.at * 100) + '%', x0 + w * k, 258, 13, CREAM, clamp(k, .15, .85), a); if (W.best > 0) { chalkLine([[x0 + w * W.best, 280], [x0 + w * W.best, 300]], SKY, 3, a); text('Best', x0 + w * W.best, 322, 10, SKY, .5, a); }
+    text('Z: try this section again', 240, 372, 18, (menuTick >> 4) & 1 ? GOLD : CREAM, .5, a); text('R: restart from the beginning', 240, 408, 13, CREAM, .5, a); text('or refresh the page (F5)', 240, 436, 13, '#dcd8c6', .5, a);
+  }
+}
+
+function render() {
+  if (typeof NODE === 'undefined') syncMusic();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  if (shake > 0 && !isPaused) ctx.translate(sin(currentTick * 2.1) * shake * .35, cos(currentTick * 2.7) * shake * .35);
+  renderBoard();
+  if (scene === 'title') { renderTitle(); ctx.restore(); return; }
+  for (const f of fx) if (f.under) renderFx(f);
+  for (const e of entities) if (e.hz && e.kind !== 'wall') renderEntity(e);
+  for (const e of entities) if (!e.hz) renderEntity(e);
+  renderBoss();
+  for (const s of shots) s.pen ? spr('stick0', s.x, s.y, -DOWN, 2.1, .5) : spr('shot' + s.k, s.x, s.y, s.k ? atan2(s.vy, s.vx) + DOWN : 0, 1, .62);
+  for (const i of items) spr(i.pull ? 'stamp' : 'star', i.x, i.y, sin(i.t * .1) * .3, i.pull ? .5 : .85, .85);
+  if (scene === 'play') renderPlayer();
+  for (const e of entities) if (e.kind === 'wall') renderEntity(e);
+  for (const b of bullets) if (b.r > 8) renderBullet(b);
+  for (const b of bullets) if (b.r <= 8) renderBullet(b);
+  for (const f of fx) if (!f.under && f.k !== 'period') renderFx(f);
+  if (wipe) { const e = eraserAt(wipe.t); spr('eraser', e.x, e.y + 40 * sin(wipe.t * .9), .5 * e.dir, 1.9); }
+  if (scene === 'play' && !dialogueState.active) renderHitbox();
+  for (const f of fx) if (f.k === 'period') renderFx(f);
+  ctx.restore();
+  if (scene === 'play' && !dialogueState.active) { renderHud(); renderCutin(); if (banner) text(banner.text, 240, 210, 18, GOLD, .5, min(1, banner.t / 8, (110 - banner.t) / 20)); }
+  if (dialogueState.active) renderDialogue();
+  if (scene === 'over' || scene === 'clear') renderEnd();
+  if (isPaused) { ctx.fillStyle = 'rgba(8,18,15,.6)'; ctx.fillRect(0, 0, 480, 640); text('PAUSED', 240, 270, 30, CREAM, .5); text('Press P to carry on', 240, 318, 13, GOLD, .5); }
+}
+
+// --- CORE LOOP (DO NOT MODIFY) ---
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const delta = timestamp - lastTime;
+  lastTime = timestamp;
+  accumulator += delta;
+  
+  while (accumulator >= TICK_MS) {
+    update();
+    accumulator -= TICK_MS;
+  }
+  
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
